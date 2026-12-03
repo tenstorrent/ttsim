@@ -251,10 +251,14 @@ static inline bool tensix_expanding(const TensixState *p_tensix, uint32_t pipe) 
     return p_tensix->mop[pipe].busy || p_tensix->replay_play_left[pipe];
 }
 
+// The places the expanders leave free in the instruction FIFO, so that the pushes tensix_can_push_inst admits once an
+// expansion has ended (at most 42) always fit, with the one entry the FIFO keeps empty
+#define TENSIX_INST_FIFO_PUSH_ROOM 64
+
 // Moves instructions out of the MOP and Replay Expanders into the instruction FIFO while it has room
 void tensix_frontend_step(TensixState *p_tensix, uint32_t pipe) {
     bool was_expanding = tensix_expanding(p_tensix, pipe);
-    while (inst_fifo_used(p_tensix, pipe) < TENSIX_INST_FIFO_SIZE - 1) { // the FIFO keeps one entry empty
+    while (inst_fifo_used(p_tensix, pipe) < TENSIX_INST_FIFO_SIZE - TENSIX_INST_FIFO_PUSH_ROOM) {
         if (p_tensix->replay_play_left[pipe]) {
             // A REPLAY the MOP Expander emitted holds a place behind it until its last instruction
             bool mop_replay_end = p_tensix->mop[pipe].busy && (p_tensix->replay_play_left[pipe] == 1);
@@ -1015,6 +1019,16 @@ static inline uint32_t dst_encode_fp32(uint32_t x) {
     return (uint32_t(dst_encode_bf16(x >> 16)) << 16) | (x & 0xFFFF);
 }
 
+// A tf32 move's 32-bit cell. With dest_32b_lo, Blackhole (HW erratum TEN-4245) also ORs the high half into the low one
+static inline uint32_t dst_encode_tf32_move(uint32_t x, bool dest_32b_lo) {
+    uint32_t cell = dst_encode_fp32(x);
+    if (!dest_32b_lo) {
+        return cell;
+    }
+    TTSIM_VERIFY(TT_ARCH_VERSION == 1, UndefinedBehavior, "tf32 with dest_32b_lo");
+    return cell | (cell >> 16);
+}
+
 static inline int32_t sign_mag32_total_order(uint32_t x) {
     if (x & 0x80000000) {
         return x ^ 0x7FFFFFFF;
@@ -1028,11 +1042,11 @@ uint32_t tensix_dst_rd32(TensixState *p_tensix, uint32_t pipe, uint32_t offset) 
 #if TT_ARCH_VERSION == 1
     uint32_t state_id = get_state_id(p_tensix, pipe);
     const TensixConfigState *p_config = &p_tensix->config[state_id];
-    TTSIM_VERIFY(pipe == 1, UnimplementedFunctionality, "pipe=%d", pipe);
+    TTSIM_VERIFY(pipe == 1, UnsupportedFunctionality, "pipe=%d", pipe);
     uint32_t fmt = p_config->RISC_DEST_ACCESS_CTRL_SEC1_fmt;
     bool unsigned_int = p_config->RISC_DEST_ACCESS_CTRL_SEC1_unsigned_int;
-    TTSIM_VERIFY(!fmt || (fmt == 2) || (fmt == 3), UnimplementedFunctionality, "fmt=%d", fmt);
-    TTSIM_VERIFY(!unsigned_int, UnimplementedFunctionality, "unsigned_int=%d", unsigned_int);
+    TTSIM_VERIFY(!fmt || (fmt == 2) || (fmt == 3), UnsupportedFunctionality, "fmt=%d", fmt);
+    TTSIM_VERIFY(!unsigned_int, UnsupportedFunctionality, "unsigned_int=%d", unsigned_int);
 
     TTSIM_ASSERT(!(offset & 3), "misaligned offset=0x%x", offset);
     uint32_t addr = offset >> 2;
@@ -1056,7 +1070,7 @@ uint32_t tensix_dst_rd32(TensixState *p_tensix, uint32_t pipe, uint32_t offset) 
     }
     return value;
 #else
-    TTSIM_ERROR_NOFMT(UnimplementedFunctionality);
+    TTSIM_ERROR_NOFMT(UnsupportedFunctionality);
 #endif
 }
 #endif
@@ -1387,7 +1401,7 @@ TENSIX_EXECUTE_MOVA2D() {
     // Note: FP16A_FORCE_Enable (thread_cfg56/55) is not instantiated and errors on write; always 0
     uint32_t src_a_fmt = math_srca_format(p_tensix, p_config, pipe, src_a_bank);
     TTSIM_VERIFY((src_a_fmt != 12) && (src_a_fmt != 13), UndefinedBehavior, "src_a_fmt=%d", src_a_fmt);
-    if ((TT_ARCH_VERSION == 1) && p_config->ALU_ACC_CTRL_Fp32_enabled && !dest_32b_lo) {
+    if ((TT_ARCH_VERSION == 1) && p_config->ALU_ACC_CTRL_Fp32_enabled) {
         src_a_fmt = 4;
     }
     bool use_8b_exponent;
@@ -1418,9 +1432,8 @@ TENSIX_EXECUTE_MOVA2D() {
                 value = 0;
             }
             if (use_dst32b) {
-                TTSIM_VERIFY(!dest_32b_lo, UndefinedBehavior, "tf32 with dest_32b_lo=%d (HW erratum TEN-4245)", dest_32b_lo);
                 TTSIM_VERIFY(use_8b_exponent, UnsupportedFunctionality, "tf32 use_8b_exponent=%d", use_8b_exponent);
-                write_dst32b(p_tensix, dst_row + row, col, dst_encode_fp32(value));
+                write_dst32b(p_tensix, dst_row + row, col, dst_encode_tf32_move(value, dest_32b_lo));
             } else if (!use_8b_exponent) {
                 TTSIM_VERIFY(!dest_32b_lo, UnsupportedFunctionality, "dest_32b_lo=%d use_8b_exponent=%d", dest_32b_lo, use_8b_exponent);
                 value = ((value & 0x80000000) >> 16) | ((value & 0x0FFFE000) >> 13);
@@ -1501,9 +1514,8 @@ TENSIX_EXECUTE_MOVB2D() {
             value = src_format_mask(value, src_b_fmt);
 #endif
             if (use_dst32b) {
-                TTSIM_VERIFY(!dest_32b_lo, UndefinedBehavior, "tf32 with dest_32b_lo=%d (HW erratum TEN-4245)", dest_32b_lo);
                 TTSIM_VERIFY(use_8b_exponent, UnsupportedFunctionality, "tf32 use_8b_exponent=%d", use_8b_exponent);
-                write_dst32b(p_tensix, dst_row + row, col, dst_encode_fp32(value));
+                write_dst32b(p_tensix, dst_row + row, col, dst_encode_tf32_move(value, dest_32b_lo));
             } else if (!use_8b_exponent) {
                 TTSIM_VERIFY(!dest_32b_lo, UnsupportedFunctionality, "dest_32b_lo=%d use_8b_exponent=%d", dest_32b_lo, use_8b_exponent);
                 value = ((value & 0x80000000) >> 16) | ((value & 0x0FFFE000) >> 13);
@@ -2561,8 +2573,9 @@ TENSIX_EXECUTE_PACR() {
     TTSIM_VERIFY(intermediate_format == pack_src_format, UndefinedBehavior,
         "intermediate_format=%d mismatches late_from_format=%d", intermediate_format, pack_src_format);
     uint32_t pack_fmt_conv_mode = (p_config->PCK_DEST_RD_CTRL_Read_32b_data << 8) | (pack_src_format << 4) | pack_dst_format;
+    // A 16-bit Dest read with an FP32 intermediate is no conversion: each datum's low half is a Dest cell's raw bits
+    TTSIM_VERIFY(pack_fmt_conv_mode > 0x0F, UnsupportedFunctionality, "pack_fmt_conv_mode=0x%x", pack_fmt_conv_mode);
     TTSIM_VERIFY((pack_fmt_conv_mode == 0x10) || (pack_fmt_conv_mode == 0x11) || (pack_fmt_conv_mode == 0x15) || // fp16 src, fp32/fp16/bf16 dst
-                 ((pack_fmt_conv_mode == 0x00) && (TT_ARCH_VERSION == 1)) || // bh only, refused below
                  ((pack_fmt_conv_mode == 0x1A) && (TT_ARCH_VERSION == 1)) || // bh only fp16 src, fp8 dst
                  (pack_fmt_conv_mode == 0x26) || // bfp8a src, bfp8 dst
                  (pack_fmt_conv_mode == 0x50) || (pack_fmt_conv_mode == 0x55) || // bf16 src, fp32/bf16 dst
@@ -2584,14 +2597,6 @@ TENSIX_EXECUTE_PACR() {
         TTSIM_VERIFY(!p_config->PCK_DEST_RD_CTRL_Round_10b_mant, UnsupportedFunctionality,
             "pack_fmt_conv_mode=0x%x round_10b_mant=%d", pack_fmt_conv_mode, p_config->PCK_DEST_RD_CTRL_Round_10b_mant);
     }
-#if TT_ARCH_VERSION == 1
-    if (pack_fmt_conv_mode == 0x00) {
-        TTSIM_VERIFY(!p_config->STACC_RELU_ApplyRelu && !p_config->PCK_DEST_RD_CTRL_Read_int8, UnsupportedFunctionality,
-            "pack_fmt_conv_mode=0x0 apply_relu=%d read_raw=%d", p_config->STACC_RELU_ApplyRelu, p_config->PCK_DEST_RD_CTRL_Read_int8);
-        // Each datum's low 16 bits come from another Dest row
-        TTSIM_ERROR(UnsupportedFunctionality, "pack_fmt_conv_mode=0x0");
-    }
-#endif
     uint32_t src_element_size_bits = get_element_size(pack_src_format);
     uint32_t dst_element_size_bits = get_element_size(pack_dst_format);
     uint32_t src_element_align = (src_element_size_bits + 7) / 8; // no alignment needed for 2/4-bit formats
@@ -2793,7 +2798,6 @@ TENSIX_EXECUTE_PACR() {
 #endif
             TTSIM_VERIFY(edge_mask_c <= 1, UnsupportedFunctionality, "edge_mask_c=%d", edge_mask_c);
             uint32_t edge_mask = edge_mask_c ? p_config->PCK_EDGE_OFFSET_SEC1_mask : p_config->PCK_EDGE_OFFSET_SEC0_mask;
-            TTSIM_VERIFY((edge_mask == 0) || (edge_mask == 1) || (edge_mask == 0xFFFF), UntestedFunctionality, "edge_mask=0x%x", edge_mask);
             TTSIM_VERIFY(!p_config->PCK_EDGE_MODE_mode, UnsupportedFunctionality, "edge_mode=%d", p_config->PCK_EDGE_MODE_mode);
 #if TT_ARCH_VERSION == 0
             tpg_x += !zero_write; // the tile position generator steps on Dst reads, and a ZeroWrite makes none
@@ -3268,6 +3272,7 @@ TENSIX_EXECUTE_UNPACR() {
     TTSIM_VERIFY(!search_cache_flush, UnsupportedFunctionality, "search_cache_flush=%d", search_cache_flush);
     TTSIM_VERIFY(!row_search, UnsupportedFunctionality, "row_search=%d", row_search);
     TTSIM_VERIFY(!auto_inc_context_id, UnsupportedFunctionality, "auto_inc_context_id=%d", auto_inc_context_id);
+    TTSIM_VERIFY(!zero_write2, UnsupportedFunctionality, "zero_write2=%d", zero_write2);
 #if TT_ARCH_VERSION == 1
     TTSIM_VERIFY(!srcb_bcast, UnsupportedFunctionality, "srcb_bcast=%d", srcb_bcast);
 #else
@@ -3727,9 +3732,6 @@ TENSIX_EXECUTE_UNPACR() {
                 TTSIM_ERROR(UnsupportedFunctionality, "unpack_to_dst=%d in_data_format=%d", unpack_to_dst, in_data_format);
             }
         }
-        if (zero_write2) {
-            TTSIM_ERROR(UntestedFunctionality, "zero_write2=%d", zero_write2);
-        }
         uint32_t row = (dst_addr + i) / ROW_SIZE;
         uint32_t *src_row = nullptr;
         if (unpack_to_dst) {
@@ -3868,10 +3870,16 @@ TENSIX_EXECUTE_UNPACR_NOP() {
             TTSIM_VERIFY(!p_tensix->thread[pipe].SRCA_SET_Base, UnsupportedFunctionality, "SRCA_SET_Base");
         }
 #if TT_ARCH_VERSION >= 1
+        // The implied format is the out-data-format, except that a bfp4 or bfp2 in-data-format (bfp4a, bfp4, bfp2a,
+        // bfp2) is recorded instead
+        uint32_t in_fmt = bits<3,0>(unpack_block_selection ? p_config->THCON_SEC1_REG0_TileDescriptor
+                                                           : p_config->THCON_SEC0_REG0_TileDescriptor);
+        uint32_t fmt = ((in_fmt & 3) == 3) ? in_fmt
+                     : unpack_block_selection ? p_config->THCON_SEC1_REG2_Out_data_format : p_config->THCON_SEC0_REG2_Out_data_format;
         if (unpack_block_selection) {
-            p_tensix->src_b_format[unpack_bank] = p_config->THCON_SEC1_REG2_Out_data_format;
+            p_tensix->src_b_format[unpack_bank] = fmt;
         } else {
-            p_tensix->src_a_format[unpack_bank] = p_config->THCON_SEC0_REG2_Out_data_format;
+            p_tensix->src_a_format[unpack_bank] = fmt;
         }
 #endif
     }
@@ -4076,7 +4084,6 @@ TENSIX_EXECUTE_ADDRCRZW() {
 TENSIX_EXECUTE_SETDVALID() {
 #if TT_ARCH_VERSION == 0
     TTSIM_VERIFY(setvalid, UnsupportedFunctionality, "setvalid=%d", setvalid);
-    TTSIM_VERIFY((setvalid == 2) || (setvalid == 3), UntestedFunctionality, "setvalid=%d", setvalid);
 
     if (setvalid & 1) {
         uint32_t unpack_bank = p_tensix->src_a_unpack_bank;
@@ -5891,6 +5898,8 @@ TENSIX_EXECUTE_SETC16() {
 // instruction. Blackhole takes the flag, the SrcA format and Fp32_enabled as the instruction is issued, as ttsim does.
 static bool tensix_execute_rmwcib(TensixState *p_tensix, uint32_t pipe, uint32_t data, uint32_t mask, uint32_t cfg_reg_addr) {
     TTSIM_VERIFY(cfg_reg_addr < 4 * TENSIX_CFG_STATE_SIZE, NonContractualBehavior, "cfg_reg_addr=%d writes nothing", cfg_reg_addr);
+    TTSIM_VERIFY(cfg_reg_addr != RISCV_IC_INVALIDATE_InvalidateAll_ADDR32, NonContractualBehavior,
+        "RMWCIB of RISCV_IC_INVALIDATE_InvalidateAll stores the mask but invalidates nothing; use WRCFG or a store");
     uint32_t state_id = get_state_id(p_tensix, pipe);
     uint32_t value = tensix_cfg_rd32(p_tensix, state_id, 4 * cfg_reg_addr);
     value = (value & ~mask) | (data & mask);

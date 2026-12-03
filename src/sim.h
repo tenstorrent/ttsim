@@ -45,7 +45,9 @@ struct Rv64HartState {
 };
 
 #define TENSIX_INST_PIPES 3
-#define TENSIX_INST_FIFO_SIZE 512
+// Far deeper than the hardware's: ttsim's FIFO also holds what the MOP and Replay Expanders have expanded, which the
+// hardware's expanders emit only as their FIFO drains
+#define TENSIX_INST_FIFO_SIZE 1024
 #define REPLAY_BUF_SIZE 32
 #define REPLAY_BUF_ENTRIES REPLAY_BUF_SIZE
 #define SRC_ROWS 64
@@ -67,6 +69,7 @@ struct Rv64HartState {
 #define ADC_Z_MASK 0xFF // 8 bits
 #define ADC_W_MASK 0xFF // 8 bits
 #endif
+#define TENSIX_SEMAPHORES 8
 #if TT_ARCH_VERSION == 1
 #define TENSIX_CFG_STATE_SIZE 56
 #define TENSIX_THD_STATE_SIZE 68
@@ -255,8 +258,8 @@ struct TensixState {
     uint32_t expand_pipes_active; // pipes whose MOP or Replay Expander has instructions still to emit
 
     uint8_t mutex[TT_ARCH_VERSION ? 5 : 8]; // odd, but per docs, BH has fewer mutexes than WH
-    uint8_t sem[8];
-    uint8_t sem_max[8];
+    uint8_t sem[TENSIX_SEMAPHORES];
+    uint8_t sem_max[TENSIX_SEMAPHORES];
     // The block mask and semaphores of each thread's last STALLWAIT or SEMWAIT, until an instruction that block mask
     // holds reaches the Wait Gate; block mask 0 = none
     uint32_t wait_block[TENSIX_INST_PIPES];
@@ -353,6 +356,7 @@ struct TensixTile {
     uint32_t rv32_cores_paused; // executed PAUSE, so not stepped until the next multiple of PAUSE_CLOCKS
 #if RV64_CORES_PER_T_TILE
     uint32_t rv64_cores_active;
+    uint32_t rv64_cores_wfi; // out of reset, but waiting in WFI for an interrupt mie enables, so not stepped
 #endif
     Rv32HartState rv32[RV32_CORES_PER_T_TILE];
 #if RV64_CORES_PER_T_TILE
@@ -389,6 +393,9 @@ struct TensixTile {
     uint32_t niu_mst_nonposted_wr_req_sent[NUM_NOCS];
     uint32_t niu_mst_posted_wr_req_sent[NUM_NOCS];
     uint8_t niu_mst_reqs_outstanding[NUM_NOCS][NUM_NOC_TRANSACTION_IDS];
+#if (TT_ARCH_VERSION == 1)
+    uint8_t noc_fifo_room[NUM_NOCS][NUM_NOC_CMD_BUFS]; // requests software knows each command FIFO has room for
+#endif
     uint32_t overlay_stream_remote_src[TENSIX_NUM_NOC_OVERLAY_STREAMS];
     uint32_t overlay_stream_remote_dest_buf_start[TENSIX_NUM_NOC_OVERLAY_STREAMS];
     uint32_t overlay_stream_remote_dest_buf_size[TENSIX_NUM_NOC_OVERLAY_STREAMS];
@@ -446,6 +453,9 @@ struct EthTile {
     uint32_t niu_mst_nonposted_wr_req_sent[NUM_NOCS];
     uint32_t niu_mst_posted_wr_req_sent[NUM_NOCS];
     uint8_t niu_mst_reqs_outstanding[NUM_NOCS][NUM_NOC_TRANSACTION_IDS];
+#if (TT_ARCH_VERSION == 1)
+    uint8_t noc_fifo_room[NUM_NOCS][NUM_NOC_CMD_BUFS];
+#endif
     uint32_t overlay_stream_remote_src[ETH_NUM_NOC_OVERLAY_STREAMS];
     uint32_t overlay_stream_remote_dest_buf_start[ETH_NUM_NOC_OVERLAY_STREAMS];
     uint32_t overlay_stream_remote_dest_buf_size[ETH_NUM_NOC_OVERLAY_STREAMS];

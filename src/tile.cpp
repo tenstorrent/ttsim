@@ -928,34 +928,6 @@ static uint32_t debug_bus_rd_data(const TensixState *p_tensix, uint32_t ctrl) {
             set_bits(data, 4, 120, (channel ? p->ch1_w_cr : p->ch0_w_cr) & 0xFF);
             return data[read32_sel];
         }
-        if (signal_sel == 9) { // SrcA/SrcB control
-            set_bits(data, 4, 84, !(p_tensix->src_a_valid & (1 << p_tensix->src_a_unpack_bank)));
-            set_bits(data, 4, 85, !!(p_tensix->src_a_valid & (1 << p_tensix->src_a_matrix_bank)));
-            // XXX may want to fill in bits 89:86 (slight variations on these other signals)
-            set_bits(data, 4, 90, !!(p_tensix->src_a_valid & 2));
-            set_bits(data, 4, 91, !!(p_tensix->src_a_valid & 1));
-            set_bits(data, 4, 92, p_tensix->src_a_matrix_bank);
-            set_bits(data, 4, 93, p_tensix->src_a_matrix_bank);
-            set_bits(data, 4, 94, p_tensix->src_a_unpack_bank);
-#if TT_ARCH_VERSION == 0
-            set_bits(data, 4, 100, !(p_tensix->src_b_valid & (1 << p_tensix->src_b_unpack_bank)));
-            set_bits(data, 4, 101, !!(p_tensix->src_b_valid & (1 << p_tensix->src_b_matrix_bank)));
-            // XXX may want to fill in bits 105:102 (slight variations on these other signals)
-            set_bits(data, 4, 106, !!(p_tensix->src_b_valid & 2));
-            set_bits(data, 4, 107, !!(p_tensix->src_b_valid & 1));
-            set_bits(data, 4, 108, p_tensix->src_b_matrix_bank);
-            set_bits(data, 4, 109, p_tensix->src_b_matrix_bank);
-            set_bits(data, 4, 110, p_tensix->src_b_unpack_bank);
-#else
-            set_bits(data, 4, 100, p_tensix->src_b_matrix_bank);
-            set_bits(data, 4, 101, p_tensix->src_b_matrix_bank);
-            set_bits(data, 4, 102, p_tensix->src_b_unpack_bank);
-            // XXX may want to fill in bits 104:103 (slight variations on these other signals)
-            set_bits(data, 4, 105, !!(p_tensix->src_b_valid & 1));
-            set_bits(data, 4, 106, !!(p_tensix->src_b_valid & 2));
-#endif
-            return data[read32_sel];
-        }
     } else if (daisy_sel == 3) {
         if (signal_sel == 4) { // fidelity phases
             constexpr uint32_t FIDELITY_BASE_BIT = TT_ARCH_VERSION ? 60 : 62;
@@ -1352,7 +1324,14 @@ static uint32_t noc_regs_rd32(uint32_t tile_id, uint32_t noc_instance, uint32_t 
             // doesn't overlap them) and show the FIFOs as before that store, e.g. 0 right after the enable unless
             // software reads the register back or fences first. We apply stores in order, one of the legal outcomes;
             // not checked.
-            return bits<16,16>(p_tile->base.niu_cfg_0[noc_instance]) ? 0x10101010 : 0;
+            if (!bits<16,16>(p_tile->base.niu_cfg_0[noc_instance])) {
+                return 0;
+            }
+            // Software may now issue 16 requests on each command buffer before it reads this again (noc_regs_wr32)
+            for (uint32_t buf = 0; buf < NUM_NOC_CMD_BUFS; buf++) {
+                p_tile->noc_fifo_room[noc_instance][buf] = 16;
+            }
+            return 0x10101010;
         NOC_REGS_NOC_CMD_BUF_OVFL_CASES()
             return 0;
 #endif
@@ -1689,6 +1668,18 @@ static void noc_regs_wr32(uint32_t tile_id, uint32_t noc_instance, uint32_t offs
 #endif
         NOC_REGS_NOC_CMD_CTRL_CASES()
             TTSIM_VERIFY(data == 1, UndefinedBehavior, "noc_cmd_ctrl[%d] data=0x%x", cmd_buf, data);
+#if (TT_ARCH_VERSION == 1)
+            // With the FIFOs on, a request into a full FIFO is discarded. Requests complete when issued here, so check
+            // what software knows instead: no more requests than the last CMD_BUF_AVAIL read showed room for
+            // (NOC_CMD_CTRL reads idle while requests still wait in the FIFO, so polling it doesn't count). ttsim-perf
+            // checks the FIFO it models.
+            if (bits<16,16>(p_tile->base.niu_cfg_0[noc_instance])) {
+                TTSIM_VERIFY(p_tile->noc_fifo_room[noc_instance][cmd_buf], UndefinedBehavior,
+                    "NOC_CMD_CTRL with command buffer %d's FIFO possibly full: more requests than the last CMD_BUF_AVAIL read showed room for",
+                    cmd_buf);
+                p_tile->noc_fifo_room[noc_instance][cmd_buf]--;
+            }
+#endif
             if constexpr (tile_type == 'E') {
                 eth_set_busy(p_tile);
             }
@@ -1702,7 +1693,17 @@ static void noc_regs_wr32(uint32_t tile_id, uint32_t noc_instance, uint32_t offs
                 p_tile->niu_mst_reqs_outstanding[noc_instance][i] = 0;
             }
             break;
-        NOC_REGS_NIU_CFG_0_CASES() p_tile->base.niu_cfg_0[noc_instance] = data; break;
+        NOC_REGS_NIU_CFG_0_CASES()
+#if (TT_ARCH_VERSION == 1)
+            // FIFOs coming on are empty: ttsim leaves no entries behind with them off
+            if (bits<16,16>(data & ~p_tile->base.niu_cfg_0[noc_instance])) {
+                for (uint32_t buf = 0; buf < NUM_NOC_CMD_BUFS; buf++) {
+                    p_tile->noc_fifo_room[noc_instance][buf] = 16;
+                }
+            }
+#endif
+            p_tile->base.niu_cfg_0[noc_instance] = data;
+            break;
         NOC_REGS_NOC_X_ID_TRANSLATE_TABLE_0_CASES()
         NOC_REGS_NOC_X_ID_TRANSLATE_TABLE_1_CASES()
         NOC_REGS_NOC_X_ID_TRANSLATE_TABLE_2_CASES()
@@ -1824,11 +1825,17 @@ static void tensix_mop_cfg_wr32(uint32_t tile_id, uint32_t riscv_id, uint32_t of
 static uint32_t tensix_regfile_rd32(uint32_t tile_id, uint32_t riscv_id, uint32_t offset) {
     TensixTile *p_tile = &g_t_tiles[tile_id];
     // BRISC's window holds all three threads' GPRs, thread t's at offset 0x100 * t. Nothing orders the read against a
-    // Tensix instruction still in flight that writes the GPR: it returns the old value or the new one.
+    // Tensix instruction still in flight that writes the GPR: it returns the old value or the new one. Offsets 0x400
+    // and up alias the offset with bits 11:10 clear (NonContractualBehavior); a slot with no thread hangs BRISC.
     if (riscv_id == RV32_ID_BRISC) {
-        TTSIM_VERIFY(offset < 0x300, UndefinedBehavior, "offset=0x%x", offset);
+        TTSIM_VERIFY((offset & 0x3FF) < 0x300, UndefinedBehavior, "offset=0x%x", offset);
+        TTSIM_VERIFY(offset < 0x400, UnsupportedFunctionality, "BRISC GPR alias, offset=0x%x", offset);
         riscv_id = RV32_ID_TRISC0 + (offset >> 8);
         offset &= 0xFF;
+    } else {
+        // A TRISC's window holds its own thread's GPRs; offsets 0x100 and up alias the offset with bits 11:8 clear
+        // (NonContractualBehavior)
+        TTSIM_VERIFY(offset < 0x100, UnsupportedFunctionality, "TRISC GPR alias, offset=0x%x", offset);
     }
     auto [tensix_id, pipe] = trisc_pipe(riscv_id);
     TTSIM_ASSERT(!(offset & 3), "misaligned offset=0x%x", offset);
@@ -1843,9 +1850,15 @@ static uint32_t tensix_regfile_rd32(uint32_t tile_id, uint32_t riscv_id, uint32_
 static void tensix_regfile_wr32(uint32_t tile_id, uint32_t riscv_id, uint32_t offset, uint32_t data) {
     TensixTile *p_tile = &g_t_tiles[tile_id];
     // BRISC's window also holds threads 1 and 2's GPRs (address bits 9:8 pick the thread); its writes there are legal,
-    // not modeled.
-    TTSIM_VERIFY((riscv_id != RV32_ID_BRISC) || (offset < 0x100) || (offset >= 0x300), UnsupportedFunctionality,
-        "BRISC write to thread %d GPRs, offset=0x%x", offset >> 8, offset);
+    // not modeled. Offsets 0x400 and up alias as for reads.
+    if (riscv_id == RV32_ID_BRISC) {
+        TTSIM_VERIFY((offset & 0x3FF) < 0x300, UndefinedBehavior, "offset=0x%x", offset);
+        TTSIM_VERIFY(offset < 0x400, UnsupportedFunctionality, "BRISC GPR alias, offset=0x%x", offset);
+        TTSIM_VERIFY(offset < 0x100, UnsupportedFunctionality, "BRISC write to thread %d GPRs, offset=0x%x", offset >> 8,
+            offset);
+    } else {
+        TTSIM_VERIFY(offset < 0x100, UnsupportedFunctionality, "TRISC GPR alias, offset=0x%x", offset);
+    }
     riscv_id = (riscv_id == RV32_ID_BRISC) ? RV32_ID_TRISC0 : riscv_id;
     auto [tensix_id, pipe] = trisc_pipe(riscv_id);
     TTSIM_ASSERT(!(offset & 3), "misaligned offset=0x%x", offset);
@@ -2212,6 +2225,11 @@ static void eth_mac_regs_wr32(uint32_t tile_id, uint32_t offset, uint32_t data) 
 static std::pair<bool, uint32_t> t_tile_mmio_rd32(uint32_t tile_id, uint32_t riscv_id, uint64_t addr) {
     switch (addr) {
         case RISCV_TDMA_REGS_BASE ... RISCV_TDMA_REGS_LIMIT:
+#if TT_ARCH_VERSION == 1
+            // Only BRISC and the TRISCs reach these on BH: an access from NCRISC or the NoC never completes, and a NoC
+            // one also stops the tile's own reads of its NIU registers
+            TTSIM_VERIFY(riscv_id < 4, UndefinedBehavior, "TDMA-RISC registers from riscv_id=%d", riscv_id);
+#endif
             return {true, riscv_tdma_regs_rd32(tile_id, addr - RISCV_TDMA_REGS_BASE)};
         case RISCV_DEBUG_REGS_BASE ... RISCV_DEBUG_REGS_LIMIT:
             return {true, riscv_debug_regs_rd32<'T'>(tile_id, 0, addr - RISCV_DEBUG_REGS_BASE)};
@@ -2257,6 +2275,9 @@ static std::pair<bool, uint64_t> t_tile_mmio_rd64(uint32_t tile_id, uint32_t ris
 static bool t_tile_mmio_wr32(uint32_t tile_id, uint32_t riscv_id, uint64_t addr, uint32_t data) {
     switch (addr) {
         case RISCV_TDMA_REGS_BASE ... RISCV_TDMA_REGS_LIMIT:
+#if TT_ARCH_VERSION == 1
+            TTSIM_VERIFY(riscv_id < 4, UndefinedBehavior, "TDMA-RISC registers from riscv_id=%d", riscv_id);
+#endif
             riscv_tdma_regs_wr32(tile_id, addr - RISCV_TDMA_REGS_BASE, data);
             return true;
         case RISCV_DEBUG_REGS_BASE ... RISCV_DEBUG_REGS_LIMIT:
@@ -2275,7 +2296,7 @@ static bool t_tile_mmio_wr32(uint32_t tile_id, uint32_t riscv_id, uint64_t addr,
             return true;
 #if TT_ARCH_VERSION >= 1
         case TENSIX_DST_BASE ... TENSIX_DST_LIMIT:
-            TTSIM_ERROR(UnimplementedFunctionality, "tensix_dst: offset=0x%x", uint32_t(addr - TENSIX_DST_BASE));
+            TTSIM_ERROR(UnsupportedFunctionality, "tensix_dst: offset=0x%x", uint32_t(addr - TENSIX_DST_BASE));
 #endif
         case TENSIX_REGFILE_BASE ... TENSIX_REGFILE_LIMIT:
             tensix_regfile_wr32(tile_id, riscv_id, addr - TENSIX_REGFILE_BASE, data);

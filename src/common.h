@@ -18,7 +18,6 @@ enum class TTSimErrorCategory {
     UnpredictableValue, // as defined in tt-isa-documentation
     NonContractualBehavior, // as defined in tt-isa-documentation
     AssertionFailure, // internal bug in simulator
-    UntestedFunctionality, // implemented, but inadequate test coverage to enable yet
     UnimplementedFunctionality, // not implemented yet
     UnsupportedFunctionality, // planned to never be implemented
     SystemError, // OS errors and similar

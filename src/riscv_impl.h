@@ -556,7 +556,8 @@ static void RV_XLEN_PREFIX(f_alu)(RiscvHartState *p_hart, uint32_t inst) {
         }
         case 0x60: {
             TTSIM_VERIFY((funct3 <= 4) || (funct3 == 7), UndefinedBehavior, "FCVT rm=%d", funct3);
-            TTSIM_VERIFY((funct3 == 0) || (funct3 == 7), UnsupportedFunctionality, "FCVT rm=%d", funct3);
+            TTSIM_VERIFY((funct3 == 0) || (funct3 == 7), NonContractualBehavior,
+                "FCVT rm=%d is ignored (always rne): use rm=0 or 7", funct3);
             uint32_t value;
             switch (r_src1) {
                 case 0: value = fp32_to_i32(a); break; // FCVT.W.S
@@ -570,7 +571,8 @@ static void RV_XLEN_PREFIX(f_alu)(RiscvHartState *p_hart, uint32_t inst) {
         }
         case 0x68: {
             TTSIM_VERIFY((funct3 <= 4) || (funct3 == 7), UndefinedBehavior, "FCVT rm=%d", funct3);
-            TTSIM_VERIFY((funct3 == 0) || (funct3 == 7), UnsupportedFunctionality, "FCVT rm=%d", funct3);
+            TTSIM_VERIFY((funct3 == 0) || (funct3 == 7), NonContractualBehavior,
+                "FCVT rm=%d is ignored (always rne): use rm=0 or 7", funct3);
             uint32_t value;
             switch (r_src1) {
                 case 0: value = i32_to_fp32(p_hart->x_regs[r_src0]); break; // FCVT.S.W
@@ -660,10 +662,7 @@ template<class T> static bool RV_XLEN_PREFIX(mem_rd)(RiscvHartState *p_hart, uin
 #if TT_ARCH_VERSION == 0
         TTSIM_ERROR(UnsupportedFunctionality, "8-bit MMIO loads do not work on all device apertures");
 #else
-        TTSIM_ERROR(UntestedFunctionality, "8-bit MMIO load");
-        auto [done, data] = tile_mmio_rd32(p_hart->tile_type, p_hart->tile_id, p_hart->riscv_id, addr & ~uint_xlen_t(3));
-        *p_data = (data >> (8 * (addr & 3))) & 0xFF;
-        return done;
+        TTSIM_ERROR(UnsupportedFunctionality, "8-bit MMIO load");
 #endif
     } else if constexpr (size == 2) {
 #if TT_ARCH_VERSION == 0
@@ -1183,6 +1182,8 @@ static void RV_XLEN_PREFIX(ecall_ebreak)(RiscvHartState *p_hart, uint32_t inst) 
         // MIE takes MPIE back, and MPIE is left set; MPP stays at machine mode, the only one there is
         p_hart->mstatus = (p_hart->mstatus & ~MSTATUS_MIE) | ((p_hart->mstatus >> 4) & MSTATUS_MIE) | MSTATUS_MPIE;
         dm_interrupt_update(p_hart->tile_id, p_hart->riscv_id);
+    } else if (inst == 0x10500073) { // WFI
+        dm_wfi(p_hart->tile_id, p_hart->riscv_id);
     } else if ((inst & 0xFFF07FFF) == 0xFC000073) { // tt.cache.cflush.d.l1
         // Writes back and invalidates entire L1 D$ (rs1 = x0) or one line; this is a nop in this simulator
     } else if ((inst & 0xFFF07FFF) == 0xFC200073) { // tt.cache.cdiscard.d.l1

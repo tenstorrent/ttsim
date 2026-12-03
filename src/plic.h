@@ -109,8 +109,12 @@ static inline void plic_write(Plic *p_plic, uint32_t offset, uint32_t val) {
         } else { // COMPLETE
             uint32_t w = val >> 5;
             uint32_t b = 1u << (val & 31);
-            TTSIM_VERIFY((val >= 1) && (val <= p_plic->num_sources) && (p_plic->enable[ctx][w] & b) && (p_plic->claimed[w] & b), UnimplementedFunctionality,
+            TTSIM_VERIFY((val >= 1) && (val <= p_plic->num_sources) && (p_plic->enable[ctx][w] & b), UnimplementedFunctionality,
                 "complete id=%u context=%u", val, ctx);
+            // Not matched to a claim. Unclaimed and not pending, it changes nothing. Unclaimed and pending, the design ends
+            // its service, so the next claim leaves a raised level pending once more: not modeled.
+            TTSIM_VERIFY((p_plic->claimed[w] & b) || !(p_plic->pending[w] & b), UnimplementedFunctionality,
+                "complete id=%u context=%u: pending, not claimed", val, ctx);
             p_plic->claimed[w] &= ~b;
             // Gateway re-pends if the source line is still asserted at completion (level source).
             if (p_plic->level[w] & b) {
