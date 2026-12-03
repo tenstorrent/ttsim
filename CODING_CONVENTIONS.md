@@ -60,7 +60,6 @@ are explicitly forbidden by safety-cert customer requirements.
 - **Fail hard and early.** Print an error and terminate (`_Exit(1)`) rather than printing a warning and continuing or silently misbehaving.
 - **Use `TTSIM_ERROR` and `TTSIM_VERIFY`:** These require every error to be tagged with one of a standardized set of
   error categories.
-- **Gating unproven code:** Code paths lacking adequate tests must remain disabled as `UntestedFunctionality` until proven reliable.
 - Always error on unsupported features, unexpected states, or conditions that are not expected in production;
   refuse rather than guess.
 - **Pick the category that says who must act:** software broke the spec (`UndefinedBehavior` only where the spec gives

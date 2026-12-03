@@ -26,11 +26,6 @@ owners can route fixes to the right place.
   without a strong justification for why the cost of implementation and testing is worthwhile.
 - `UnimplementedFunctionality`: a feature that should eventually be implemented in the simulator
   but is not yet. Distinct from `UnsupportedFunctionality`, which is intentional.
-- `UntestedFunctionality`: the simulator has reached a code path that is implemented but where the
-  specific combination of inputs, configuration, or state has not been exercised by tests or
-  cross-checked against silicon or RTL. The implementation may be correct, but there is no positive
-  evidence that it is; the check exists to surface these cases conservatively until directed
-  validation is added.
 - `AssertionFailure`: an internal invariant of the simulator has been violated. This indicates a
   simulator bug.
 

@@ -277,7 +277,6 @@ to indicate whether the simulator or the software being simulated is at fault (s
 [Simulator Error Handling](docs/sim_error_handling.md) for the full design rationale):
 - **UndefinedBehavior, UnpredictableValue, NonContractualBehavior**: See
   [tt-isa-documentation glossary](https://github.com/tenstorrent/tt-isa-documentation/blob/main/Glossary.md)
-- **UntestedFunctionality**: Feature is implemented but lacks sufficient test coverage to be enabled
 - **UnimplementedFunctionality**: Feature not yet implemented but planned for future support
 - **UnsupportedFunctionality**: Feature unlikely to be implemented without strong justification
 - **SystemError/ConfigurationError**: OS errors or issues with command line options, environment variables,
