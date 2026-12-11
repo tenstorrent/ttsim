@@ -16,7 +16,8 @@
 import argparse
 import json
 import re
-from typing import TextIO
+from dataclasses import dataclass
+from typing import Optional, TextIO
 
 def reg_case_values(module_name: str, reg: dict) -> list[str]:
     reg_name = reg['name']
@@ -67,98 +68,130 @@ def write_default_cases_macro(f: TextIO, module: dict, suffix: str, rw_filter: s
 def mask(msb: int, lsb: int) -> int:
     return ((1 << (msb + 1)) - 1) & ~((1 << lsb) - 1)
 
-# A register's elements as (case label, member): a dense array as one range of labels, indexed by the switched offset o
-def reg_elements(b: str, reg: dict) -> list[tuple[str, str]]:
-    r = reg['name']
-    name = f'{b.upper()}_{r.upper()}'
-    count = reg.get('count', 1)
-    if count == 1:
-        return [(name, f'(r).{r}')]
-    if int(reg['stride'], 0) * 8 == reg['width'] == 32:
-        return [(f'{name}(0) ... {name}({count - 1})', f'(r).{r}[{name}_INDEX(o)]')]
-    return [(f'{name}({i})', f'(r).{r}[{i}]') for i in range(count)]
+@dataclass
+class Field:
+    name: str
+    msb: int
+    lsb: int
+    sw: str
+    reset: int
+    onwrite: Optional[str] = None
+    onread: Optional[str] = None
+    singlepulse: bool = False
 
-def write_block(f: TextIO, block: dict) -> None:
-    b = block['name']
-    for reg in block['regs']:
-        r = reg['name']
-        width = reg['width']
-        assert (width in {32, 64}) or (not (width % 32) and (reg.get('count', 1) == 1)), (b, reg)
-        offset = int(reg['offset'], 0)
-        if reg.get('count', 1) > 1:
-            stride = int(reg['stride'], 0)
+@dataclass
+class Reg:
+    name: str
+    offset: int
+    width: int
+    fields: list[Field]
+    count: int = 1 # an array of count registers at a stride
+    stride: int = 0
+    hand: bool = False # hand-written code reads and writes it
+
+@dataclass
+class Block:
+    name: str
+    type: str
+    regs: list[Reg]
+    struct: str = ''
+
+@dataclass
+class Instance:
+    name: str
+    base: int # in the map that instances it
+    size: int
+    contents: Optional[str] = None # the map or block it holds
+    count: int = 1 # an array of count instances at a stride
+    stride: int = 0
+
+# A register's elements as (case label, member): a dense array as one range of labels, indexed by the switched offset o
+def reg_elements(b: str, reg: Reg) -> list[tuple[str, str]]:
+    r = reg.name
+    name = f'{b.upper()}_{r.upper()}'
+    if reg.count == 1:
+        return [(name, f'(r).{r}')]
+    if (reg.stride * 8) == reg.width == 32:
+        return [(f'{name}(0) ... {name}({reg.count - 1})', f'(r).{r}[{name}_INDEX(o)]')]
+    return [(f'{name}({i})', f'(r).{r}[{i}]') for i in range(reg.count)]
+
+def write_block(f: TextIO, block: Block) -> None:
+    b = block.name
+    for reg in block.regs:
+        (r, width, offset, stride) = (reg.name, reg.width, reg.offset, reg.stride)
+        assert (width in {32, 64}) or (not (width % 32) and (reg.count == 1)), (b, reg)
+        if reg.count > 1:
             f.write(f'#define {b.upper()}_{r.upper()}(i) (0x{offset:X} + 0x{stride:X} * (i))\n')
             f.write(f'#define {b.upper()}_{r.upper()}_INDEX(offset) (((offset) - 0x{offset:X}) / 0x{stride:X})\n')
         else:
             f.write(f'#define {b.upper()}_{r.upper()} 0x{offset:X}\n')
         used = 0
-        for field in reg['fields']:
-            m = mask(field['msb'], field['lsb'])
-            assert not (used & m) and (field['msb'] < width), (b, r, field)
+        for field in reg.fields:
+            m = mask(field.msb, field.lsb)
+            assert not (used & m) and (field.msb < width), (b, r, field)
             used |= m
-            name = f'{b.upper()}_{r.upper()}_{field["name"].upper()}'
+            name = f'{b.upper()}_{r.upper()}_{field.name.upper()}'
             if width > 64: # within its 32-bit word
-                assert (field['msb'] // 32) == (field['lsb'] // 32), (b, r, field)
-                f.write(f'#define {name}_WORD {field["lsb"] // 32}\n')
-            (msb, lsb) = ((field['msb'] % 32, field['lsb'] % 32) if (width > 64) else (field['msb'], field['lsb']))
+                assert (field.msb // 32) == (field.lsb // 32), (b, r, field)
+                f.write(f'#define {name}_WORD {field.lsb // 32}\n')
+            (msb, lsb) = ((field.msb % 32, field.lsb % 32) if (width > 64) else (field.msb, field.lsb))
             (t, suffix) = ('uint64_t', 'ull') if (width == 64) else ('uint32_t', 'u')
             f.write(f'#define {name} {msb}, {lsb}\n')
             f.write(f'#define {name}_VAL(x) (({t}(x) << {lsb}) & 0x{mask(msb, lsb):X}{suffix})\n')
         if width <= 64:
-            assert 'fields_mask' not in {field['name'] for field in reg['fields']}, (b, r)
+            assert 'fields_mask' not in {field.name for field in reg.fields}, (b, r)
             f.write(f'#define {b.upper()}_{r.upper()}_FIELDS_MASK 0x{used:X}{"ull" if (width == 64) else "u"}\n')
     f.write('\n')
 
-    t = block['struct']
+    t = block.struct
     resets = []
-    for reg in block['regs']:
-        if reg.get('hand'):
+    for reg in block.regs:
+        if reg.hand:
             continue
-        reset = sum(int(field['reset'], 0) << field['lsb'] for field in reg['fields'])
-        count = reg.get('count', 1)
+        reset = sum(field.reset << field.lsb for field in reg.fields)
         if not reset:
-            resets.append(f'.{reg["name"]} = ' + ('0x0' if ((count == 1) and (reg['width'] <= 64)) else '{}'))
-        elif reg['width'] > 64:
-            resets.append(f'.{reg["name"]} = {{{", ".join(f"0x{(reset >> (32 * w)) & 0xFFFFFFFF:X}" for w in range(reg["width"] // 32))}}}')
-        elif count == 1:
-            resets.append(f'.{reg["name"]} = 0x{reset:X}')
+            resets.append(f'.{reg.name} = ' + ('0x0' if ((reg.count == 1) and (reg.width <= 64)) else '{}'))
+        elif reg.width > 64:
+            resets.append(f'.{reg.name} = {{{", ".join(f"0x{(reset >> (32 * w)) & 0xFFFFFFFF:X}" for w in range(reg.width // 32))}}}')
+        elif reg.count == 1:
+            resets.append(f'.{reg.name} = 0x{reset:X}')
         else:
-            resets.append(f'.{reg["name"]} = {{{", ".join([f"0x{reset:X}"] * count)}}}')
-    assert 'at_reset' not in {reg['name'] for reg in block['regs']}, b
+            resets.append(f'.{reg.name} = {{{", ".join([f"0x{reset:X}"] * reg.count)}}}')
+    assert 'at_reset' not in {reg.name for reg in block.regs}, b
     f.write(f'static constexpr {t} {b.upper()}_AT_RESET = {{{", ".join(resets)}}};\n\n')
 
     rd_cases = []
     wr_cases = []
-    for reg in block['regs']:
-        if reg.get('hand'):
+    for reg in block.regs:
+        if reg.hand:
             continue
-        r = reg['name']
-        wide = reg['width'] > 64
-        for half in range(reg['width'] // 32):
+        r = reg.name
+        wide = reg.width > 64
+        for half in range(reg.width // 32):
             shift = 32 * half
             half_mask = mask(shift + 31, shift)
-            fields = [field for field in reg['fields'] if mask(field['msb'], field['lsb']) & half_mask]
+            fields = [field for field in reg.fields if mask(field.msb, field.lsb) & half_mask]
             if not fields:
                 continue
-            assert all(field['sw'] in {'r', 'rw'} for field in fields), (b, reg) # reads of write-only fields: not yet needed
-            assert not any(field.get('singlepulse') or field.get('onread') for field in fields), (b, reg) # not plain storage: a hand register
+            assert all(field.sw in {'r', 'rw'} for field in fields), (b, reg) # reads of write-only fields: not yet needed
+            assert not any(field.singlepulse or field.onread for field in fields), (b, reg) # not plain storage: a hand register
             rw = 0
             woset = 0
             for field in fields:
-                m = mask(field['msb'], field['lsb']) & half_mask
-                onwrite = field.get('onwrite')
-                if field['sw'] == 'r':
+                m = mask(field.msb, field.lsb) & half_mask
+                onwrite = field.onwrite
+                if field.sw == 'r':
                     continue
                 elif onwrite is None:
                     rw |= m
                 elif onwrite == 'woset':
                     woset |= m
                 else:
-                    raise NotImplementedError(f'{b}.{r}.{field["name"]}: onwrite = {onwrite}')
+                    raise NotImplementedError(f'{b}.{r}.{field.name}: onwrite = {onwrite}')
             if wide: # held as 32-bit words
                 (rw, woset) = (rw >> shift, woset >> shift)
-            t_data = f'(uint64_t(data) << {shift})' if (shift and not wide) else ('uint64_t(data)' if (reg['width'] == 64) else 'data')
-            suffix = 'ull' if (reg['width'] == 64) else 'u'
+            t_data = f'(uint64_t(data) << {shift})' if (shift and not wide) else ('uint64_t(data)' if (reg.width == 64) else 'data')
+            suffix = 'ull' if (reg.width == 64) else 'u'
             for (label, member) in reg_elements(b, reg):
                 label += f' + {4 * half}' if half else ''
                 if wide:
@@ -174,48 +207,40 @@ def write_block(f: TextIO, block: dict) -> None:
     f.write(' \\\n'.join([f'#define {b.upper()}_RD32_CASES(r, o)'] + rd_cases) + '\n')
     f.write(' \\\n'.join([f'#define {b.upper()}_WR32_CASES(r, o, data)'] + wr_cases) + '\n\n')
 
-# The last byte of a block's registers
-def block_extent(block: dict) -> int:
-    return max(int(reg['offset'], 0) + ((reg.get('count', 1) - 1) * int(reg.get('stride', '0'), 0)) + (reg['width'] // 8) - 1
-               for reg in block['regs'])
+# The last byte of registers
+def regs_extent(regs: list[Reg]) -> int:
+    return max(reg.offset + ((reg.count - 1) * reg.stride) + (reg.width // 8) - 1 for reg in regs)
 
 # Each map's instances, as MAP_NAME_BASE and MAP_NAME_LIMIT (an array's as MAP_NAME_BASE(i) and MAP_NAME_LIMIT(i), with
 # MAP_NAME_INDEX(addr)), MAP_NAME_OFFSET(addr), the offset within the instance, and MAP_NAME_CASES(), the case labels of
 # its addresses. Instances, and the registers of a map named after a block, must not overlap, and a nested map or a block
 # must fit in the instance that holds it.
-def write_maps(f: TextIO, data: dict) -> None:
-    blocks = {b['name']: b for b in data['blocks']}
-    maps = {m['name']: m['instances'] for m in data['maps']}
+def write_maps(f: TextIO, blocks: dict[str, Block], maps: dict[str, list[Instance]]) -> None:
     for (name, instances) in maps.items():
         spans = []
         if name in blocks:
-            spans += [(int(reg['offset'], 0), block_extent({'regs': [reg]}), reg['name']) for reg in blocks[name]['regs']]
+            spans += [(reg.offset, regs_extent([reg]), reg.name) for reg in blocks[name].regs]
         for x in instances:
-            (base, size, count) = (int(x['base'], 0), int(x['size'], 0), x.get('count', 1))
-            stride = int(x.get('stride', '0'), 0)
-            assert (count == 1) or (stride >= size), (name, x)
-            spans += [(base + (i * stride), base + (i * stride) + size - 1, f'{x["name"]}[{i}]') for i in range(count)]
-            contents = x.get('contents')
-            if contents in maps:
-                assert max(int(y['base'], 0) + ((y.get('count', 1) - 1) * int(y.get('stride', '0'), 0)) + int(y['size'], 0)
-                           for y in maps[contents]) <= size, (name, x)
-            if contents in blocks:
-                assert block_extent(blocks[contents]) < size, (name, x)
-            assert (contents is None) or (contents in maps) or (contents in blocks), (name, x)
+            assert (x.count == 1) or (x.stride >= x.size), (name, x)
+            spans += [(x.base + (i * x.stride), x.base + (i * x.stride) + x.size - 1, f'{x.name}[{i}]') for i in range(x.count)]
+            if x.contents in maps:
+                assert max(y.base + ((y.count - 1) * y.stride) + y.size for y in maps[x.contents]) <= x.size, (name, x)
+            if x.contents in blocks:
+                assert regs_extent(blocks[x.contents].regs) < x.size, (name, x)
+            assert (x.contents is None) or (x.contents in maps) or (x.contents in blocks), (name, x)
         spans.sort()
         for (a, b) in zip(spans, spans[1:]):
             assert a[1] < b[0], (name, a, b) # an overlap
 
         for x in instances:
-            n = f'{name.upper()}_{x["name"].upper()}'
-            (base, size, count) = (int(x['base'], 0), int(x['size'], 0), x.get('count', 1))
+            n = f'{name.upper()}_{x.name.upper()}'
+            (base, size, count, stride) = (x.base, x.size, x.count, x.stride)
             if count == 1:
                 f.write(f'#define {n}_BASE 0x{base:X}\n')
                 f.write(f'#define {n}_LIMIT 0x{base + size - 1:X}\n')
                 f.write(f'#define {n}_OFFSET(addr) ((addr) - {n}_BASE)\n')
                 f.write(f'#define {n}_CASES() case {n}_BASE ... {n}_LIMIT:\n')
                 continue
-            stride = int(x['stride'], 0)
             f.write(f'#define {n}_BASE(i) (0x{base:X} + 0x{stride:X} * (i))\n')
             f.write(f'#define {n}_LIMIT(i) ({n}_BASE(i) + 0x{size - 1:X})\n')
             f.write(f'#define {n}_INDEX(addr) (((addr) - 0x{base:X}) / 0x{stride:X})\n')
@@ -229,12 +254,13 @@ def write_maps(f: TextIO, data: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument('--chip', action='store', required=True)
+    parser.add_argument('--tile', action='store', required=True, help='the tile registers (JSON)')
     parser.add_argument('--out', action='store', required=True)
     args = parser.parse_args()
 
-    with open(f'../data/{args.chip}/tile_regs.json') as f:
+    with open(args.tile) as f:
         data = json.load(f)
+    (blocks, maps) = ([], {})
 
     with open(args.out, 'w') as f:
         for entry in data['address_map']:
@@ -267,6 +293,8 @@ def main() -> None:
                     f.write(' \\\n'.join(case_lines) + '\n')
                 if reset_value is not None:
                     f.write(f'#define {module_name.upper()}_{reg_name.upper()}_RESET_VALUE 0x{reset_value:X}\n')
+                if not reg.get('is_64bit', False): # the bits a write may set: all 32 unless the data says fewer
+                    f.write(f'#define {module_name.upper()}_{reg_name.upper()}_WRITE_MASK {reg.get("mask", "0xFFFFFFFF")}u\n')
             f.write('\n')
 
         for module in data['regs']:
@@ -277,15 +305,14 @@ def main() -> None:
 
         structs = {}
         type_fields = {}
-        for block in data['blocks']:
+        for block in blocks:
             # a type named after one of its blocks is that block alone, which gives its own field positions
-            assert (block['type'] == block['name']) or (block['type'] not in {b['name'] for b in data['blocks']}), block['type']
-            block['struct'] = ''.join(word.capitalize() for word in block['type'].split('_'))
-            layout = [(reg['name'], reg['offset'], reg['width'], reg.get('count', 1), reg.get('stride')) for reg in block['regs']
-                      if not reg.get('hand')]
-            assert structs.setdefault(block['struct'], layout) == layout, block['name']
-            fields = [(reg['name'], field['name'], field['msb'], field['lsb']) for reg in block['regs'] for field in reg['fields']]
-            type_fields[block['type']] = [x for x in type_fields.get(block['type'], fields) if x in fields]
+            assert (block.type == block.name) or (block.type not in {b.name for b in blocks}), block.type
+            block.struct = ''.join(word.capitalize() for word in block.type.split('_'))
+            layout = [(reg.name, reg.offset, reg.width, reg.count, reg.stride) for reg in block.regs if not reg.hand]
+            assert structs.setdefault(block.struct, layout) == layout, block.name
+            fields = [(reg.name, field.name, field.msb, field.lsb) for reg in block.regs for field in reg.fields]
+            type_fields[block.type] = [x for x in type_fields.get(block.type, fields) if x in fields]
         for (t, layout) in structs.items():
             f.write(f'struct {t} {{\n')
             for (name, _, width, count, _) in layout:
@@ -295,15 +322,15 @@ def main() -> None:
                     f.write(f'    uint{width}_t {name}' + (f'[{count}];\n' if (count > 1) else ';\n'))
             f.write('};\n\n')
         for (t, fields) in type_fields.items():
-            if t in {b['name'] for b in data['blocks']}:
-                assert [b['type'] for b in data['blocks']].count(t) == 1, t
+            if t in {b.name for b in blocks}:
+                assert [b.type for b in blocks].count(t) == 1, t
                 continue
             for (r, name, msb, lsb) in fields:
                 f.write(f'#define {t.upper()}_{r.upper()}_{name.upper()} {msb}, {lsb}\n')
             f.write('\n')
-        for block in data['blocks']:
+        for block in blocks:
             write_block(f, block)
-        write_maps(f, data)
+        write_maps(f, {b.name: b for b in blocks}, maps)
 
     with open(args.out) as f:
         names = re.findall(r'^#define (\w+)', f.read(), re.MULTILINE)

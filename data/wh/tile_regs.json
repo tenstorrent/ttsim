@@ -208,10 +208,9 @@
         },
         {
           "offset": "0x14",
-          "rw": "ro",
+          "rw": "rw",
           "reset_value": "0x00000428",
-          "name": "status",
-          "write": "unsupported"
+          "name": "status"
         },
         {
           "offset": "0x18",
@@ -659,7 +658,7 @@
         {
           "offset": "0x1B0",
           "rw": "rw",
-          "reset_value": "0x00047800",
+          "reset_value": "0x00047000",
           "name": "soft_reset_0"
         },
         {
@@ -801,7 +800,8 @@
           "reset_value": "0x00000000",
           "name": "noc_targ_addr_mid",
           "array_size": 4,
-          "array_stride": "0x400"
+          "array_stride": "0x400",
+          "mask": "0x0FFFFFFF"
         },
         {
           "offset": "0xC",
@@ -817,7 +817,8 @@
           "reset_value": "0x00000000",
           "name": "noc_ret_addr_mid",
           "array_size": 4,
-          "array_stride": "0x400"
+          "array_stride": "0x400",
+          "mask": "0x0FFFFFFF"
         },
         {
           "offset": "0x18",
@@ -874,13 +875,13 @@
         {
           "offset": "0x100",
           "rw": "rw",
-          "reset_value": "0x00000000",
+          "reset_value": "0x00000004",
           "name": "niu_cfg_0"
         },
         {
           "offset": "0x104",
           "rw": "rw",
-          "reset_value": "0x00000000",
+          "reset_value": "0x00005804",
           "name": "router_cfg_0"
         },
         {
@@ -1258,7 +1259,5 @@
         }
       ]
     }
-  ],
-  "blocks": [],
-  "maps": []
+  ]
 }

@@ -20,15 +20,16 @@ struct Plic {
     uint32_t claimed[PLIC_MAX_WORDS];
     uint32_t enable[PLIC_MAX_CONTEXTS][PLIC_MAX_WORDS];
     uint32_t threshold[PLIC_MAX_CONTEXTS];
+    bool claim_ignores_threshold; // a claim takes the highest-priority source even at or below the threshold
 };
 
 static inline uint32_t plic_words(const Plic *p_plic) {
     return (p_plic->num_sources + 32) / 32;
 }
 
-// Highest-priority enabled+pending source above this context's threshold (ties: lowest id),
-// skipping sources already claimed (in service). 0 = none.
-static inline uint32_t plic_best(const Plic *p_plic, uint32_t ctx) {
+// Highest-priority enabled+pending source of priority 1 or more (ties: lowest id), skipping sources already claimed (in
+// service). 0 = none.
+static inline uint32_t plic_max(const Plic *p_plic, uint32_t ctx) {
     uint32_t best = 0;
     uint32_t best_pri = 0;
     for (uint32_t s = 1; s <= p_plic->num_sources; s++) {
@@ -44,12 +45,18 @@ static inline uint32_t plic_best(const Plic *p_plic, uint32_t ctx) {
             continue;
         }
         uint32_t pri = p_plic->priority[s];
-        if ((pri > p_plic->threshold[ctx]) && (pri > best_pri)) {
+        if (pri > best_pri) {
             best_pri = pri;
             best = s;
         }
     }
     return best;
+}
+
+// The source that raises this context's interrupt line: plic_max, if its priority is above the threshold. 0 = none.
+static inline uint32_t plic_best(const Plic *p_plic, uint32_t ctx) {
+    uint32_t s = plic_max(p_plic, ctx);
+    return (s && (p_plic->priority[s] > p_plic->threshold[ctx])) ? s : 0;
 }
 
 static inline uint32_t plic_read(Plic *p_plic, uint32_t offset) {
@@ -77,7 +84,7 @@ static inline uint32_t plic_read(Plic *p_plic, uint32_t offset) {
             return p_plic->threshold[ctx];
         }
         if (reg == 4) { // CLAIM
-            uint32_t s = plic_best(p_plic, ctx);
+            uint32_t s = p_plic->claim_ignores_threshold ? plic_max(p_plic, ctx) : plic_best(p_plic, ctx);
             if (s) {
                 uint32_t w = s >> 5;
                 uint32_t b = 1u << (s & 31);

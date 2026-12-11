@@ -684,7 +684,7 @@
         {
           "offset": "0x1B0",
           "rw": "rw",
-          "reset_value": "0x00047800",
+          "reset_value": "0x00047000",
           "name": "soft_reset_0"
         },
         {
@@ -932,7 +932,8 @@
           "reset_value": "0x00000000",
           "name": "noc_targ_addr_hi",
           "array_size": 4,
-          "array_stride": "0x800"
+          "array_stride": "0x800",
+          "mask": "0x00FFFFFF"
         },
         {
           "offset": "0xC",
@@ -956,7 +957,8 @@
           "reset_value": "0x00000000",
           "name": "noc_ret_addr_hi",
           "array_size": 4,
-          "array_stride": "0x800"
+          "array_stride": "0x800",
+          "mask": "0x00FFFFFF"
         },
         {
           "offset": "0x18",
@@ -992,8 +994,8 @@
         },
         {
           "offset": "0x2C",
-          "rw": "wo",
-          "reset_value": null,
+          "rw": "rw",
+          "reset_value": "0x00000000",
           "name": "noc_brcst_exclude",
           "array_size": 4,
           "array_stride": "0x800"
@@ -1010,7 +1012,9 @@
           "offset": "0x44",
           "rw": "ro",
           "reset_value": null,
-          "name": "noc_node_id"
+          "name": "noc_node_id",
+          "array_size": 4,
+          "array_stride": "0x800"
         },
         {
           "offset": "0x60",
@@ -1037,13 +1041,13 @@
         {
           "offset": "0x100",
           "rw": "rw",
-          "reset_value": "0x00000000",
+          "reset_value": "0x00000004",
           "name": "niu_cfg_0"
         },
         {
           "offset": "0x104",
           "rw": "rw",
-          "reset_value": "0x00000000",
+          "reset_value": "0x00005804",
           "name": "router_cfg_0"
         },
         {
@@ -1362,6 +1366,12 @@
           "name": "remote_reg_data"
         },
         {
+          "offset": "0x4C",
+          "rw": "rw",
+          "reset_value": "0x00000100",
+          "name": "local_seq_update_timeout"
+        },
+        {
           "offset": "0x6C",
           "rw": "wo",
           "reset_value": null,
@@ -1471,7 +1481,5 @@
         }
       ]
     }
-  ],
-  "blocks": [],
-  "maps": []
+  ]
 }

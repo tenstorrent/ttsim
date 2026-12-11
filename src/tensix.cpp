@@ -41,6 +41,8 @@ uint32_t tensix_debug_array_rd32(const TensixState *p_tensix, uint32_t cmd) {
     TTSIM_VERIFY(upper == 2, UnsupportedFunctionality, "DBG_ARRAY_RD_CMD: upper=0x%x", upper);
     // Note: BH does not appear to apply dst_row_valid in most cases, though in some cases
     // it will pick up carried state from a previous packer instruction (not modeled here)
+    // Note: HW erratum (Wormhole, Blackhole): the read uses packer 0's Dst read port and leaves packer 0 busy: a later
+    // packer wait or packer 0's next PACR hangs or packs wrong data until packer 0 is soft-reset; not modeled
     if ((TT_ARCH_VERSION == 1) || p_tensix->dst_row_valid[row]) {
         return p_tensix->dst[row][2*sel] | (uint32_t(p_tensix->dst[row][2*sel + 1]) << 16);
     }
@@ -295,6 +297,11 @@ void tensix_frontend_step(TensixState *p_tensix, uint32_t pipe) {
 bool tensix_thread_idle(const TensixState *p_tensix, uint32_t pipe) {
     if (tensix_expanding(p_tensix, pipe)) {
         return false;
+    }
+    // A STALLWAIT or SEMWAIT whose condition isn't met has left for the Wait Gate, which holds the instructions after it
+    if (inst_fifo_used(p_tensix, pipe) == 1) {
+        uint32_t opcode = bits<31,24>(p_tensix->inst[pipe][p_tensix->inst_rd_ptr[pipe]]);
+        return (opcode == TENSIX_OPCODE_STALLWAIT) || (opcode == TENSIX_OPCODE_SEMWAIT);
     }
     return p_tensix->inst_rd_ptr[pipe] == p_tensix->inst_wr_ptr[pipe];
 }
@@ -968,12 +975,14 @@ static inline void write_dst16b(TensixState *p_tensix, uint32_t row, uint32_t co
 
 static inline uint16_t sfpu_read_cell16(TensixState *p_tensix, uint32_t bank, uint32_t row, uint32_t col) {
     TTSIM_ASSERT(bank == SFPU_CELL_DEST);
-    return read_dst16b(p_tensix, row, col);
+    // The Vector Unit doesn't consult the row valid flags: a row ZEROACC left undefined reads the bits it still holds
+    return p_tensix->dst[dst_row_ref(p_tensix, row, false).stored][col];
 }
 
 static inline uint32_t sfpu_read_cell32(TensixState *p_tensix, uint32_t bank, uint32_t row, uint32_t col) {
     TTSIM_ASSERT(bank == SFPU_CELL_DEST);
-    return read_dst32b(p_tensix, row, col);
+    DstRowRef r = dst_row_ref(p_tensix, row, true);
+    return (uint32_t(p_tensix->dst[r.stored][col]) << 16) | p_tensix->dst[r.stored + DST32B_LO_ROW_OFFSET][col];
 }
 
 static inline void sfpu_write_cell16(TensixState *p_tensix, uint32_t bank, uint32_t row, uint32_t col, uint16_t data) {
@@ -1122,7 +1131,6 @@ TENSIX_EXECUTE_MOVD2A() {
     const TensixConfigState *p_config = &p_tensix->config[state_id];
     // Note: FP16A_FORCE_Enable (thread_cfg56/55) is not instantiated and errors on write; always 0
     uint32_t src_a_fmt = math_srca_format(p_tensix, p_config, pipe, src_a_bank);
-    TTSIM_VERIFY((src_a_fmt != 12) && (src_a_fmt != 13), UndefinedBehavior, "src_a_fmt=%d", src_a_fmt);
     TTSIM_VERIFY((src_a_fmt == 0) || (src_a_fmt == 1) || (src_a_fmt == 4) || (src_a_fmt == 5) || (src_a_fmt == 6) ||
                  (src_a_fmt == 7), // fp32, fp16, tf32, bf16, bfp8, bfp4
         UnsupportedFunctionality, "src_a_fmt=%d", src_a_fmt);
@@ -1180,7 +1188,6 @@ TENSIX_EXECUTE_MOVD2B() {
         src_a_fmt = p_tensix->src_b_format[src_b_bank];
     }
 #endif
-    TTSIM_VERIFY((src_a_fmt != 12) && (src_a_fmt != 13), UndefinedBehavior, "src_a_fmt=%d", src_a_fmt);
     TTSIM_VERIFY((src_a_fmt == 0) || (src_a_fmt == 1) || (src_a_fmt == 4) || (src_a_fmt == 5) || (src_a_fmt == 6) ||
                  (src_a_fmt == 7) || (src_a_fmt == 8), // fp32, fp16, tf32, bf16, bfp8, bfp4, int32
         UnsupportedFunctionality, "src_a_fmt=%d", src_a_fmt);
@@ -1244,7 +1251,7 @@ TENSIX_EXECUTE_MOVB2A() {
     math_src_move(p_tensix, false);
 #if TT_ARCH_VERSION == 0
     uint32_t src_b_fmt = math_srcb_format(p_tensix, p_config, pipe, src_b_bank);
-    TTSIM_VERIFY((src_b_fmt != 12) && (src_b_fmt != 13), UndefinedBehavior, "src_b_fmt=%d", src_b_fmt);
+    TTSIM_VERIFY((src_b_fmt != 12) && (src_b_fmt != 13), UnsupportedFunctionality, "src_b_fmt=%d", src_b_fmt);
 #endif
     bool flush_denormals = !p_config->ALU_ACC_CTRL_Zero_Flag_disabled_src;
 
@@ -1269,6 +1276,8 @@ TENSIX_EXECUTE_MOVB2A() {
     return true;
 }
 
+// Note: HW erratum TEN-2864 (Blackhole): a ZEROACC in the same cycle as an unpacker or Vector Unit write to Dst (from
+// another thread, in practice) loses that write's row valid bits, even when it clears other rows; not modeled
 TENSIX_EXECUTE_ZEROACC() {
 #if TT_ARCH_VERSION >= 1
     uint32_t dst = where; // this field was renamed
@@ -1400,7 +1409,7 @@ TENSIX_EXECUTE_MOVA2D() {
     const TensixConfigState *p_config = &p_tensix->config[state_id];
     // Note: FP16A_FORCE_Enable (thread_cfg56/55) is not instantiated and errors on write; always 0
     uint32_t src_a_fmt = math_srca_format(p_tensix, p_config, pipe, src_a_bank);
-    TTSIM_VERIFY((src_a_fmt != 12) && (src_a_fmt != 13), UndefinedBehavior, "src_a_fmt=%d", src_a_fmt);
+    TTSIM_VERIFY((src_a_fmt != 12) && (src_a_fmt != 13), UnsupportedFunctionality, "src_a_fmt=%d", src_a_fmt);
     if ((TT_ARCH_VERSION == 1) && p_config->ALU_ACC_CTRL_Fp32_enabled) {
         src_a_fmt = 4;
     }
@@ -1471,14 +1480,14 @@ TENSIX_EXECUTE_MOVB2D() {
     uint32_t src_a_fmt = math_srca_cfg_format(p_config);
 #if TT_ARCH_VERSION == 0
     uint32_t src_b_fmt = math_srcb_format(p_tensix, p_config, pipe, src_b_bank);
-    TTSIM_VERIFY((src_b_fmt != 12) && (src_b_fmt != 13), UndefinedBehavior, "src_b_fmt=%d", src_b_fmt);
+    TTSIM_VERIFY((src_b_fmt != 12) && (src_b_fmt != 13), UnsupportedFunctionality, "src_b_fmt=%d", src_b_fmt);
 #endif
 #if TT_ARCH_VERSION >= 1
     if (!math_disable_implied_srca_fmt(p_tensix, pipe)) {
         src_a_fmt = p_tensix->src_b_format[src_b_bank];
     }
 #endif
-    TTSIM_VERIFY((src_a_fmt != 12) && (src_a_fmt != 13), UndefinedBehavior, "src_a_fmt=%d", src_a_fmt);
+    TTSIM_VERIFY((src_a_fmt != 12) && (src_a_fmt != 13), UnsupportedFunctionality, "src_a_fmt=%d", src_a_fmt);
     if ((TT_ARCH_VERSION == 1) && p_config->ALU_ACC_CTRL_Fp32_enabled) {
         src_a_fmt = 4;
     }
@@ -1863,8 +1872,8 @@ static bool tensix_matmul_op(TensixState *p_tensix, uint32_t pipe, uint32_t dst,
     bool is_int8 = p_config->ALU_ACC_CTRL_INT8_math_enabled;
     uint32_t src_a_fmt = math_srca_format(p_tensix, p_config, pipe, src_a_bank);
     uint32_t src_b_fmt = math_srcb_format(p_tensix, p_config, pipe, src_b_bank);
-    TTSIM_VERIFY((src_a_fmt != 12) && (src_a_fmt != 13), UndefinedBehavior, "src_a_fmt=%d", src_a_fmt);
-    TTSIM_VERIFY((src_b_fmt != 12) && (src_b_fmt != 13), UndefinedBehavior, "src_b_fmt=%d", src_b_fmt);
+    TTSIM_VERIFY((src_a_fmt != 12) && (src_a_fmt != 13), UnsupportedFunctionality, "src_a_fmt=%d", src_a_fmt);
+    TTSIM_VERIFY((src_b_fmt != 12) && (src_b_fmt != 13), UnsupportedFunctionality, "src_b_fmt=%d", src_b_fmt);
     if (is_int8) {
         TTSIM_VERIFY(src_a_fmt == 14, UnsupportedFunctionality, "int8 src_a_fmt=%d src_b_fmt=%d", src_a_fmt, src_b_fmt);
         TTSIM_VERIFY(src_b_fmt == 14, UnsupportedFunctionality, "int8 src_a_fmt=%d src_b_fmt=%d", src_a_fmt, src_b_fmt);
@@ -2052,8 +2061,8 @@ static bool tensix_elw_op(TensixState *p_tensix, uint32_t pipe, uint32_t dst, ui
     bool is_int8 = p_config->ALU_ACC_CTRL_INT8_math_enabled;
     uint32_t src_a_fmt = math_srca_format(p_tensix, p_config, pipe, src_a_bank);
     uint32_t src_b_fmt = math_srcb_format(p_tensix, p_config, pipe, src_b_bank);
-    TTSIM_VERIFY((src_a_fmt != 12) && (src_a_fmt != 13), UndefinedBehavior, "src_a_fmt=%d", src_a_fmt);
-    TTSIM_VERIFY((src_b_fmt != 12) && (src_b_fmt != 13), UndefinedBehavior, "src_b_fmt=%d", src_b_fmt);
+    TTSIM_VERIFY((src_a_fmt != 12) && (src_a_fmt != 13), UnsupportedFunctionality, "src_a_fmt=%d", src_a_fmt);
+    TTSIM_VERIFY((src_b_fmt != 12) && (src_b_fmt != 13), UnsupportedFunctionality, "src_b_fmt=%d", src_b_fmt);
     if (is_int8) {
         TTSIM_VERIFY(src_a_fmt == 14, UnsupportedFunctionality, "int8 src_a_fmt=%d src_b_fmt=%d", src_a_fmt, src_b_fmt);
         TTSIM_VERIFY(src_b_fmt == 14, UnsupportedFunctionality, "int8 src_a_fmt=%d src_b_fmt=%d", src_a_fmt, src_b_fmt);
@@ -2185,8 +2194,8 @@ TENSIX_EXECUTE_GMPOOL() {
     TTSIM_VERIFY(!p_config->ALU_ACC_CTRL_INT8_math_enabled, UnsupportedFunctionality, "ALU_ACC_CTRL_INT8_math_enabled");
     uint32_t src_a_fmt = math_srca_format(p_tensix, p_config, pipe, src_a_bank);
     uint32_t src_b_fmt = math_srcb_format(p_tensix, p_config, pipe, src_b_bank);
-    TTSIM_VERIFY((src_a_fmt != 12) && (src_a_fmt != 13), UndefinedBehavior, "src_a_fmt=%d", src_a_fmt);
-    TTSIM_VERIFY((src_b_fmt != 12) && (src_b_fmt != 13), UndefinedBehavior, "src_b_fmt=%d", src_b_fmt);
+    TTSIM_VERIFY((src_a_fmt != 12) && (src_a_fmt != 13), UnsupportedFunctionality, "src_a_fmt=%d", src_a_fmt);
+    TTSIM_VERIFY((src_b_fmt != 12) && (src_b_fmt != 13), UnsupportedFunctionality, "src_b_fmt=%d", src_b_fmt);
     TTSIM_VERIFY((src_a_fmt == 0) || (src_a_fmt == 4) || (src_a_fmt == 5) || (src_a_fmt == 6) || (src_a_fmt == 7),
         UnsupportedFunctionality, "src_a_fmt=%d src_b_fmt=%d", src_a_fmt, src_b_fmt); // fp32, tf32, bf16, bfp8, bfp4
     TTSIM_VERIFY((src_b_fmt == 0) || (src_b_fmt == 4) || (src_b_fmt == 5) || (src_b_fmt == 6) || (src_b_fmt == 7),
@@ -2211,6 +2220,9 @@ TENSIX_EXECUTE_GMPOOL() {
             max = dst_decode_fp32(read_dst32b<true>(p_tensix, dst_row, j)) & 0xFFFFE000; // truncate to TF32
         } else {
             max = uint32_t(dst_decode_bf16(read_dst16b<true>(p_tensix, dst_row, j))) << 16;
+        }
+        if (!(max & 0x7F800000)) { // the max array flushes Dest's denormals and negative zero to +0, as SrcA's
+            max = 0;
         }
         for (uint32_t i = 0; i < 16; i++) {
             uint32_t src_a_val = p_tensix->src_a[src_a_bank][src_a_row + i][j];
@@ -2256,6 +2268,13 @@ TENSIX_EXECUTE_GAPOOL() {
 
 TENSIX_EXECUTE_GATESRCRST() {
     // XXX This should verify reset_srca/b_gate_control bits
+#if TT_ARCH_VERSION == 1
+    uint32_t src_b_bank = p_tensix->src_b_matrix_bank;
+    if (!(p_tensix->src_b_valid & (1 << src_b_bank))) {
+        return false; // stall until SrcB valid (on BH only)
+    }
+    math_src_waited(p_tensix, true);
+#endif
     return true;
 }
 
@@ -3270,6 +3289,7 @@ static inline vec_u32 bfp8_to_fp32(vec_u32 x, uint32_t exp_bits) {
 TENSIX_EXECUTE_UNPACR() {
     TTSIM_VERIFY(last, UnsupportedFunctionality, "last=%d", last);
     TTSIM_VERIFY(!search_cache_flush, UnsupportedFunctionality, "search_cache_flush=%d", search_cache_flush);
+    // The tile descriptor's blobs_per_xy_plane (bits 10:8) acts only in row search or on a compressed tile, both refused
     TTSIM_VERIFY(!row_search, UnsupportedFunctionality, "row_search=%d", row_search);
     TTSIM_VERIFY(!auto_inc_context_id, UnsupportedFunctionality, "auto_inc_context_id=%d", auto_inc_context_id);
     TTSIM_VERIFY(!zero_write2, UnsupportedFunctionality, "zero_write2=%d", zero_write2);
@@ -3322,6 +3342,27 @@ TENSIX_EXECUTE_UNPACR() {
     }
     uint32_t in_data_format = bits<3,0>(tile_desc0);
     uint32_t out_data_format = unpack_block_selection ? p_config->THCON_SEC1_REG2_Out_data_format : p_config->THCON_SEC0_REG2_Out_data_format;
+    bool unpack_to_dst = false;
+    if (!unpack_block_selection) {
+        if (ovrd_thread_id) {
+            unpack_to_dst = unpack_context ? p_config->THCON_SEC0_REG2_Unpack_if_sel_cntx1 : p_config->THCON_SEC0_REG2_Unpack_if_sel_cntx0;
+        } else {
+            unpack_to_dst = p_config->THCON_SEC0_REG2_Unpack_If_Sel;
+        }
+    }
+#if TT_ARCH_VERSION == 1
+    if (!unpack_to_dst) {
+        // Into Src, Blackhole runs TF32 in as FP32 in, and these pairs as if out_data_format were in_data_format
+        bool bfp4_or_2 = (in_data_format == 7) || (in_data_format == 15);
+        bool as_fp32 = (in_data_format == 4) && ((out_data_format == 4) || (out_data_format == 5) || (out_data_format == 1));
+        bool as_in = ((out_data_format == 4) && ((in_data_format == 5) || (in_data_format == 6) || bfp4_or_2)) ||
+                     ((out_data_format == 6) && bfp4_or_2) ||
+                     (unpack_block_selection && (out_data_format == 5) && bfp4_or_2) ||
+                     (unpack_block_selection && (out_data_format == 1) && ((in_data_format == 3) || (in_data_format == 11)));
+        TTSIM_VERIFY(!as_fp32 && !as_in, NonContractualBehavior, "in_data_format=%d out_data_format=%d into Src",
+            in_data_format, out_data_format);
+    }
+#endif
     if (in_data_format == 0) { // fp32
         TTSIM_VERIFY((out_data_format == 0) || (out_data_format == 1) || (out_data_format == 4) || (out_data_format == 5), // fp32, fp16, tf32, bf16
             UndefinedBehavior, "in_data_format=%d incompatible with out_data_format=%d", in_data_format, out_data_format);
@@ -3421,14 +3462,9 @@ TENSIX_EXECUTE_UNPACR() {
 
     // Note: HW erratum (Blackhole): an UNPACR into SrcA that starts while an unpack to Dst on the same unpacker is still
     // writing can also write one or two of that unpack's last Dst rows into SrcA (row = Dst row mod 64); not modeled
-    bool unpack_to_dst = false;
-    if (!unpack_block_selection) {
-        if (ovrd_thread_id) {
-            unpack_to_dst = unpack_context ? p_config->THCON_SEC0_REG2_Unpack_if_sel_cntx1 : p_config->THCON_SEC0_REG2_Unpack_if_sel_cntx0;
-        } else {
-            unpack_to_dst = p_config->THCON_SEC0_REG2_Unpack_If_Sel;
-        }
-    }
+    // Note: HW erratum TEN-2868 (Blackhole): an UNPACR that starts before the previous one on the same unpacker has
+    // finished, when the previous one's output format is BFP2 and its own isn't (or the previous one's is BFP8, BFP4,
+    // FP8 or INT8 and its own is BFP2), drops the previous one's last datums, writes past them or hangs; not modeled
     if (unpack_to_dst) {
         TTSIM_VERIFY(!haloize, UnsupportedFunctionality, "unpack_to_dst cannot be used with haloize");
     }
@@ -3825,6 +3861,9 @@ TENSIX_EXECUTE_UNPACR_NOP() {
     uint32_t set_dvalid = (no_op == 7);
     // Note: a clear in the same cycle as a ZEROSRC with SingleBankMatrixUnit or BothBanks clears the ZEROSRC's bank
     // choice instead of the unpack bank, and the two share the SrcA clear value; not modeled (timing)
+    // Note: the SETDVALID form can switch banks before an earlier UNPACR to the same unpacker has written its last
+    // datums, which are then missing from the bank given to the Matrix Unit; software must wait for the unpacker
+    // (STALLWAIT C1 or C2) between the two. Not checked (timing)
 #endif
 
     uint32_t unpack_bank = unpack_block_selection ? p_tensix->src_b_unpack_bank : p_tensix->src_a_unpack_bank;
@@ -5261,7 +5300,7 @@ TENSIX_EXECUTE_SFPCAST() {
 }
 
 TENSIX_EXECUTE_SFPCONFIG() {
-    TTSIM_VERIFY((instr_mod1 <= 1) || ((TT_ARCH_VERSION == 1) && (instr_mod1 == 8) && (config_dest == 15)),
+    TTSIM_VERIFY((instr_mod1 <= 1) || ((TT_ARCH_VERSION >= 1) && (instr_mod1 == 8) && (config_dest == 15)),
         UnsupportedFunctionality, "instr_mod1=%d", instr_mod1);
     if (!instr_mod1) { // require all lanes of LReg[0] to be identical to one another
         if ((config_dest < 11) || (config_dest > 14)) { // ...with exception of cases where this is supported below
@@ -5300,7 +5339,7 @@ TENSIX_EXECUTE_SFPCONFIG() {
             }
             break;
         case 15: { // LaneConfig
-#if TT_ARCH_VERSION == 1
+#if TT_ARCH_VERSION >= 1
             if (instr_mod1 == 8) { // MOD1_IMM16_IS_LANE_MASK: only EXCHANGE_SRCB_SRCC may differ between SFPU instances
                 TTSIM_VERIFY(!(imm16_math & 0xAAAA), UnsupportedFunctionality, "imm16_math=0x%x", imm16_math);
                 for (uint32_t c = 0; c < 8; c++) { // instance c is written from LReg[0] lane c if imm16_math bit 2c is set
@@ -5861,6 +5900,10 @@ TENSIX_EXECUTE_WRCFG() {
     return true;
 }
 
+// Not checked: on Blackhole, a thread can start an RDCFG while an earlier Scalar Unit instruction that writes the same
+// GPR (ADDDMAREG, MULDMAREG and the like) is still executing, and that instruction's write can then land last,
+// leaving its result in the GPR. Software must wait for the Scalar Unit (STALLWAIT C0) in between; ttsim writes the
+// GPRs in program order.
 TENSIX_EXECUTE_RDCFG() {
     TTSIM_VERIFY(cfg_reg < 4 * TENSIX_CFG_STATE_SIZE, NonContractualBehavior, "cfg_reg=%d", cfg_reg);
     TTSIM_ASSERT(gpr_address < std::size(p_tensix->dma_regs[pipe]), "gpr_address=%d out of range", gpr_address);

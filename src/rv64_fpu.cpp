@@ -277,6 +277,14 @@ static uint32_t unbox32(uint64_t r) {
     return ((r >> 32) == 0xFFFFFFFFu) ? uint32_t(r) : F32_CANON_NAN;
 }
 
+static uint64_t box16(uint16_t v) {
+    return 0xFFFFFFFFFFFF0000ull | v;
+}
+
+static uint16_t unbox16(uint64_t r, uint16_t canonical_nan = 0x7E00) { // BF16's is 0x7FC0
+    return ((r >> 16) == 0xFFFFFFFFFFFFull) ? uint16_t(r) : canonical_nan;
+}
+
 static inline bool fp_off(Rv64SysHartState *h) {
     return (h->mstatus & MSTATUS_FS) == 0;
 }
@@ -341,6 +349,29 @@ void rv64_fpu_store(Rv64SysHartState *h, uint32_t inst, uint32_t size) {
             return;
         }
     }
+}
+
+// Zfhmin's FLH and FSH
+void rv64_fpu_load_h(Rv64SysHartState *h, uint32_t inst) {
+    if (fp_off(h)) {
+        return rv64_sys_raise(h, EXC_ILLEGAL_INST, inst);
+    }
+    uint64_t addr = h->x_regs[bits<19,15>(inst)] + (int32_t(inst) >> 20);
+    uint16_t v;
+    if (!rv64_sys_load(h, addr, &v, 2)) {
+        return;
+    }
+    h->f_regs[bits<11,7>(inst)] = box16(v);
+    fp_mark_dirty(h);
+}
+
+void rv64_fpu_store_h(Rv64SysHartState *h, uint32_t inst) {
+    if (fp_off(h)) {
+        return rv64_sys_raise(h, EXC_ILLEGAL_INST, inst);
+    }
+    uint64_t addr = h->x_regs[bits<19,15>(inst)] + (int32_t((inst & 0xFE000000u) | ((inst & 0xF80u) << 13)) >> 20);
+    uint16_t v = uint16_t(h->f_regs[bits<24,20>(inst)]);
+    rv64_sys_store(h, addr, &v, 2);
 }
 
 template<class U>
@@ -618,6 +649,457 @@ template<class F> static uint32_t fclass(FloatBits<F> a) {
     }
 }
 
+// m rounded by rm to a multiple of 2^drop, in units of 2^drop (neg: the value's sign); *inexact if it wasn't one.
+// m is below 2^54, so from drop 55 on the rest is nonzero and below half.
+static uint64_t round_bits(uint64_t m, int drop, uint32_t rm, bool neg, bool *inexact) {
+    if (drop <= 0) {
+        return m << -drop;
+    }
+    drop = std::min(drop, 60);
+    uint64_t q = m >> drop, rest = m & ((1ull << drop) - 1), half = 1ull << (drop - 1);
+    *inexact = rest != 0;
+    bool up = (rm == RV_RNE) ? ((rest > half) || ((rest == half) && (q & 1))) : (rm == RV_RDN) ? (neg && rest)
+            : (rm == RV_RUP) ? (!neg && rest) : ((rm == RV_RMM) && (rest >= half));
+    return q + up;
+}
+
+// Half precision (Zfhmin) and BFloat16 (Zfbfmin; E 8, M 7) have no portable host type, so their conversions are
+// integer code. A 16-bit format with E exponent and M fraction bits converts to F exactly: only a NaN changes
+// (canonical, and invalid if signaling).
+template<class F, int E, int M> static FloatBits<F> from_16(uint16_t a, uint32_t *fl) {
+    using SF = FloatFormat<F>;
+    constexpr int MB = (sizeof(F) == 4) ? 23 : 52, BIAS = (sizeof(F) == 4) ? 127 : 1023, EMAX = (1 << E) - 1;
+    FloatBits<F> sign = (a & 0x8000) ? SF::SIGN : 0;
+    int e = (a >> M) & EMAX;
+    uint32_t m = a & ((1u << M) - 1);
+    if (e == EMAX) {
+        *fl |= (m && !(m >> (M - 1))) ? FFLAG_NV : 0;
+        return m ? SF::QNAN : (sign | SF::INF);
+    }
+    if (!e) { // zero, or subnormal: normalize (unless F has the same exponent range, as single has BF16's)
+        if (!m || ((EMAX >> 1) == BIAS)) {
+            return sign | (FloatBits<F>(m) << (MB - M));
+        }
+        int z = std::countl_zero(m) - (31 - M); // the shift that brings the leading one to bit M
+        m = (m << z) & ((1u << M) - 1);
+        e = 1 - z;
+    }
+    return sign | (FloatBits<F>(e - (EMAX >> 1) + BIAS) << MB) | (FloatBits<F>(m) << (MB - M));
+}
+
+// (-1)^neg * m * 2^e (0 < m < 2^54; bit 0 may stand for any nonzero value below it) rounded to the 16-bit format: to
+// M + 1 bits, or below the minimum normal 2^EMIN to a multiple of 2^(EMIN - M); underflow is tininess after rounding
+// (to M + 1 bits, exponent unbounded) with an inexact result
+template<int E, int M> static uint16_t round_16(bool neg, uint64_t m, int e, uint32_t rm, uint32_t *fl) {
+    constexpr int EMIN = 2 - (1 << (E - 1));
+    constexpr uint16_t INF = ((1 << E) - 1) << M;
+    uint16_t sign = neg ? 0x8000 : 0;
+    int p = 64 - std::countl_zero(m), top = e + p - 1; // 2^top <= |v| < 2^(top + 1)
+    bool inexact = false, unused;
+    uint64_t r = (uint64_t(std::max(top, EMIN) - EMIN) << M) +
+                 round_bits(m, std::max(p - M - 1, EMIN - M - e), rm, neg, &inexact);
+    bool tiny = (top < EMIN - 1) || ((top == EMIN - 1) && (round_bits(m, p - M - 1, rm, neg, &unused) < (2u << M)));
+    if (r >= INF) {
+        *fl |= FFLAG_OF | FFLAG_NX;
+        bool to_max = (rm == RV_RTZ) || ((rm == RV_RDN) && !neg) || ((rm == RV_RUP) && neg);
+        return sign | (to_max ? INF - 1 : INF);
+    }
+    *fl |= inexact ? (FFLAG_NX | (tiny ? FFLAG_UF : 0)) : 0;
+    return sign | uint16_t(r);
+}
+
+// F to the 16-bit format (round_16())
+template<class F, int E, int M> static uint16_t to_16(FloatBits<F> a, uint32_t rm, uint32_t *fl) {
+    using SF = FloatFormat<F>;
+    constexpr uint16_t INF = ((1 << E) - 1) << M;
+    uint16_t sign = (a & SF::SIGN) ? 0x8000 : 0;
+    if (SF::is_nan(a)) {
+        *fl |= SF::is_snan(a) ? FFLAG_NV : 0;
+        return INF | (1 << (M - 1));
+    }
+    if (SF::is_inf(a) || SF::is_zero(a)) {
+        return sign | (SF::is_inf(a) ? INF : 0);
+    }
+    Dyadic d = dyadic(std::bit_cast<F>(a));
+    return round_16<E, M>(d.neg, uint64_t(d.m), d.e, rm, fl);
+}
+
+// Zfa's FLI.S constants (rs1 0-31); FLI.D loads the same values but for entry 1, the double minimum normal
+static const uint32_t FLI_S[32] = {
+    0xBF800000, 0x00800000, 0x37800000, 0x38000000, 0x3B800000, 0x3C000000, 0x3D800000, 0x3E000000,
+    0x3E800000, 0x3EA00000, 0x3EC00000, 0x3EE00000, 0x3F000000, 0x3F200000, 0x3F400000, 0x3F600000,
+    0x3F800000, 0x3FA00000, 0x3FC00000, 0x3FE00000, 0x40000000, 0x40200000, 0x40400000, 0x40800000,
+    0x41000000, 0x41800000, 0x43000000, 0x43800000, 0x47000000, 0x47800000, 0x7F800000, 0x7FC00000,
+};
+
+static uint64_t fli_d(uint32_t i) {
+    uint64_t s = FLI_S[i];
+    uint64_t widened = ((s >> 31) << 63) | ((((s >> 23) & 0xFF) + 1023 - 127) << 52) | ((s & 0x7FFFFF) << 29);
+    return (i == 1) ? 0x0010000000000000ull : (i == 30) ? SF64::INF : (i == 31) ? SF64::QNAN : widened;
+}
+
+// FROUND, FROUNDNX (nx: inexact is flagged): a rounded to an integer by rm, in its own format; zeros, infinities and
+// integers are copied, and a result that rounds to zero keeps a's sign
+template<class F> static FloatBits<F> fround(FloatBits<F> a, uint32_t rm, bool nx, uint32_t *fl) {
+    using SF = FloatFormat<F>;
+    if (SF::is_nan(a)) {
+        *fl |= SF::is_snan(a) ? FFLAG_NV : 0;
+        return SF::QNAN;
+    }
+    Dyadic d = dyadic(std::bit_cast<F>(a));
+    if (SF::is_inf(a) || (d.e >= 0)) {
+        return a;
+    }
+    bool inexact = false;
+    uint64_t q = round_bits(uint64_t(d.m), -d.e, rm, d.neg, &inexact); // below 2^MB: exact in F
+    *fl |= (nx && inexact) ? FFLAG_NX : 0;
+    return std::bit_cast<FloatBits<F>>(F(q)) | (a & SF::SIGN);
+}
+
+// FCVTMOD.W.D: bits 31:0 of the truncated value, sign-extended (Inf and NaN give 0); flags as FCVT.W.D's: invalid
+// when the truncation is outside the 32-bit range (or a is Inf or NaN), else inexact if it changed a
+static uint64_t fcvtmod_w(uint64_t a, uint32_t *fl) {
+    double x = std::bit_cast<double>(a);
+    bool in_range = (x > -2147483649.0) && (x < 2147483648.0); // a NaN fails both
+    *fl |= !in_range ? FFLAG_NV : (double(int64_t(x)) != x) ? FFLAG_NX : 0;
+    if (((a >> 52) & 0x7FF) == 0x7FF) {
+        return 0;
+    }
+    Dyadic d = dyadic(std::bit_cast<double>(a));
+    uint64_t m = uint64_t(d.m); // below 2^53
+    uint32_t mag = (d.e >= 32) ? 0 : (d.e >= 0) ? uint32_t(m << d.e) : (d.e > -64) ? uint32_t(m >> -d.e) : 0;
+    return uint64_t(int64_t(int32_t(d.neg ? -mag : mag)));
+}
+
+// FMINM and FMAXM (cmp false; lt: max), the minimum and maximum with any NaN operand giving the canonical NaN, and
+// FLEQ and FLTQ (cmp; lt: FLTQ), FLE and FLT with only a signaling NaN invalid
+template<class F> static uint64_t zfa_min_max_cmp(FloatBits<F> a, FloatBits<F> b, bool cmp, bool lt, uint32_t *fl) {
+    using SF = FloatFormat<F>;
+    *fl |= (SF::is_snan(a) || SF::is_snan(b)) ? FFLAG_NV : 0;
+    F fa = std::bit_cast<F>(a), fb = std::bit_cast<F>(b);
+    if (cmp) {
+        return lt ? (fa < fb) : (fa <= fb);
+    }
+    if (SF::is_nan(a) || SF::is_nan(b)) {
+        return SF::QNAN;
+    }
+    if (fa == fb) {
+        return lt ? (a & b) : (a | b); // only +0 and -0 differ here: OR the signs for min, AND them for max
+    }
+    return ((fa < fb) != lt) ? a : b;
+}
+
+// Zfh's arithmetic, in integers: each result is computed exactly as a Dyadic, then rounded once (round_16()).
+
+static Dyadic dyadic16(uint16_t a) { // a finite half
+    uint32_t unused = 0;
+    return dyadic(std::bit_cast<float>(from_16<float, 5, 10>(a, &unused)));
+}
+
+// a + b, exactly (the exponents of half sums and products are close enough for 128 bits)
+static Dyadic dadd(Dyadic a, Dyadic b) {
+    if (!a.m || !b.m) {
+        return a.m ? a : b;
+    }
+    int e = std::min(a.e, b.e);
+    unsigned __int128 x = a.m << (a.e - e), y = b.m << (b.e - e);
+    if (a.neg == b.neg) {
+        return {a.neg, x + y, e};
+    }
+    return (x >= y) ? Dyadic{a.neg, x - y, e} : Dyadic{b.neg, y - x, e};
+}
+
+// A nonzero Dyadic rounded to a half, its low bits folded into a sticky bit 0 first
+static uint16_t round_half(Dyadic d, uint32_t rm, uint32_t *fl) {
+    uint64_t hi = uint64_t(d.m >> 64);
+    int n = hi ? (128 - std::countl_zero(hi)) : (64 - std::countl_zero(uint64_t(d.m)));
+    if (n > 54) {
+        int sh = n - 54;
+        bool sticky = (d.m & (((unsigned __int128)(1) << sh) - 1)) != 0;
+        d.m = (d.m >> sh) | sticky;
+        d.e += sh;
+    }
+    return round_16<5, 10>(d.neg, uint64_t(d.m), d.e, rm, fl);
+}
+
+static bool is_nan16(uint16_t a) {
+    return (a & 0x7FFF) > 0x7C00;
+}
+
+static bool is_snan16(uint16_t a) {
+    return is_nan16(a) && !(a & 0x200);
+}
+
+// a * b + c with one rounding (FMADD.H and the rest; FADD.H is a * 1 + c, FMUL.H a * b + 0 of the product's sign). An
+// exact zero sum of nonzero or opposite-signed terms is +0, -0 when rounding down.
+static __attribute__((noinline)) uint16_t fma16(uint16_t a, uint16_t b, uint16_t c, uint32_t rm, uint32_t *fl) {
+    bool inf_a = (a & 0x7FFF) == 0x7C00, inf_b = (b & 0x7FFF) == 0x7C00, inf_c = (c & 0x7FFF) == 0x7C00;
+    bool zero_a = !(a & 0x7FFF), zero_b = !(b & 0x7FFF);
+    uint16_t ps = (a ^ b) & 0x8000;
+    bool invalid = (inf_a && zero_b) || (zero_a && inf_b) ||
+                   ((inf_a || inf_b) && inf_c && (ps != (c & 0x8000)) && !is_nan16(a) && !is_nan16(b));
+    if (is_snan16(a) || is_snan16(b) || is_snan16(c) || invalid) {
+        *fl |= FFLAG_NV;
+    }
+    if (is_nan16(a) || is_nan16(b) || is_nan16(c) || invalid) {
+        return 0x7E00;
+    }
+    if (inf_a || inf_b) {
+        return ps | 0x7C00;
+    }
+    if (inf_c) {
+        return c;
+    }
+    Dyadic p = dmul(dyadic16(a), dyadic16(b)), s = dadd(p, dyadic16(c));
+    if (!s.m) { // two zeros of one sign keep it
+        bool same_zeros = !p.m && !(c & 0x7FFF) && (ps == (c & 0x8000));
+        return (same_zeros ? ps : (rm == RV_RDN)) ? 0x8000 : 0;
+    }
+    return round_half(s, rm, fl);
+}
+
+static __attribute__((noinline)) uint16_t div16(uint16_t a, uint16_t b, uint32_t rm, uint32_t *fl) {
+    bool inf_a = (a & 0x7FFF) == 0x7C00, inf_b = (b & 0x7FFF) == 0x7C00;
+    bool zero_a = !(a & 0x7FFF), zero_b = !(b & 0x7FFF);
+    uint16_t sign = (a ^ b) & 0x8000;
+    if (is_nan16(a) || is_nan16(b) || (inf_a && inf_b) || (zero_a && zero_b)) {
+        *fl |= (is_snan16(a) || is_snan16(b) || (inf_a && inf_b) || (zero_a && zero_b)) ? FFLAG_NV : 0;
+        return 0x7E00;
+    }
+    if (inf_a || zero_b) {
+        *fl |= zero_b && !inf_a ? FFLAG_DZ : 0;
+        return sign | 0x7C00;
+    }
+    if (zero_a || inf_b) {
+        return sign;
+    }
+    Dyadic x = dyadic16(a), y = dyadic16(b); // the quotient to 29 bits and more, the remainder as a sticky bit
+    uint64_t q = (uint64_t(x.m) << 40) / uint64_t(y.m), rest = (uint64_t(x.m) << 40) % uint64_t(y.m);
+    return round_half({bool(sign), (q << 1) | (rest != 0), x.e - y.e - 41}, rm, fl);
+}
+
+static __attribute__((noinline)) uint16_t sqrt16(uint16_t a, uint32_t rm, uint32_t *fl) {
+    if (is_nan16(a) || ((a & 0x8000) && (a & 0x7FFF))) {
+        *fl |= (is_snan16(a) || !is_nan16(a)) ? FFLAG_NV : 0;
+        return 0x7E00;
+    }
+    if (!(a & 0x7FFF) || (a == 0x7C00)) {
+        return a;
+    }
+    Dyadic x = dyadic16(a);
+    uint64_t m = uint64_t(x.m) << (40 + (x.e & 1)); // an even exponent; the root to 20 bits and more
+    int e = x.e - (x.e & 1) - 40;
+    uint64_t s = 0; // the floor of the root of m (below 2^53), bit by bit
+    for (int i = 26; i >= 0; i--) {
+        uint64_t t = s | (1ull << i);
+        s = (t * t <= m) ? t : s;
+    }
+    return round_half({false, (s << 1) | (s * s != m), e / 2 - 1}, rm, fl);
+}
+
+// A half as a single, exactly, NaNs keeping their kind and payload: Zfh's compares and FMIN/FMAX order it as single
+static uint32_t widen16(uint16_t a) {
+    if ((((a >> 10) & 31) == 31) && (a & 0x3FF)) {
+        return (uint32_t(a & 0x8000) << 16) | 0x7F800000 | (uint32_t(a & 0x3FF) << 13);
+    }
+    uint32_t unused = 0;
+    return from_16<float, 5, 10>(a, &unused);
+}
+
+// FMIN.H, FMAX.H (mode 0, 1) and Zfa's FMINM.H, FMAXM.H (2, 3): as single, then the operand chosen (or the
+// canonical NaN)
+static uint16_t fmin_max16(uint16_t a, uint16_t b, uint32_t mode, uint32_t *fl) {
+    uint32_t r = (mode < 2) ? fmin_max<float>(widen16(a), widen16(b), mode, fl)
+                            : uint32_t(zfa_min_max_cmp<float>(widen16(a), widen16(b), false, mode & 1, fl));
+    return (r == widen16(a)) ? a : (r == widen16(b)) ? b : 0x7E00;
+}
+
+// FCLASS.H: as single's but for subnormals, which are normal as singles
+static uint32_t fclass16(uint16_t a) {
+    if (!((a >> 10) & 31) && (a & 0x3FF)) {
+        return (a & 0x8000) ? (1u << 2) : (1u << 5);
+    }
+    return fclass<float>(widen16(a));
+}
+
+// The OP-FP encodings rv64_fpu_op() doesn't decode: Zfh's, Zfbfmin's and Zfa's instructions, or reserved. Apart
+// from it, so that the F and D instructions dispatch as they do without them.
+static void rv64_fpu_op_ext(Rv64SysHartState *h, uint32_t inst) {
+    uint32_t funct7 = bits<31,25>(inst);
+    uint32_t funct3 = bits<14,12>(inst);
+    uint32_t r_dst = bits<11,7>(inst);
+    uint32_t r1 = bits<19,15>(inst);
+    uint32_t r2 = bits<24,20>(inst);
+    uint32_t rm = (funct3 == 7) ? ((h->fcsr >> 5) & 7) : funct3;
+    uint64_t a = h->f_regs[r1], b = h->f_regs[r2];
+    bool is_double = funct7 & 1;
+    uint32_t fl = 0;
+    switch (funct7) {
+        case 0x14: case 0x15: // FMINM, FMAXM; FLEQ, FLTQ
+        case 0x50: case 0x51: {
+            bool cmp = funct7 & 0x40;
+            if ((funct3 & 6) != (cmp ? 4 : 2)) {
+                break;
+            }
+            fp_mark_dirty(h);
+            uint64_t r = is_double ? zfa_min_max_cmp<double>(a, b, cmp, funct3 & 1, &fl)
+                                   : zfa_min_max_cmp<float>(unbox32(a), unbox32(b), cmp, funct3 & 1, &fl);
+            h->fcsr |= fl;
+            if (!cmp) {
+                h->f_regs[r_dst] = is_double ? r : box32(uint32_t(r));
+            } else if (r_dst) {
+                h->x_regs[r_dst] = r;
+            }
+            return;
+        }
+        case 0x20: case 0x21: // FCVT.S.H, FCVT.D.H; FCVT.S.BF16 (rs2 6); FROUND.S/D (rs2 4), FROUNDNX.S/D (5)
+            if (((r2 != 2) && (r2 != 4) && (r2 != 5) && ((r2 != 6) || is_double)) || (rm > 4)) {
+                break;
+            }
+            fp_mark_dirty(h);
+            if (r2 == 2) {
+                h->f_regs[r_dst] = is_double ? from_16<double, 5, 10>(unbox16(a), &fl)
+                                             : box32(from_16<float, 5, 10>(unbox16(a), &fl));
+            } else if (r2 == 6) {
+                h->f_regs[r_dst] = box32(from_16<float, 8, 7>(unbox16(a, 0x7FC0), &fl));
+            } else {
+                h->f_regs[r_dst] = is_double ? fround<double>(a, rm, r2 == 5, &fl) : box32(fround<float>(unbox32(a), rm, r2 == 5, &fl));
+            }
+            h->fcsr |= fl;
+            return;
+        case 0x22: // FCVT.H.S, FCVT.H.D; FCVT.BF16.S (rs2 8); FROUND.H (4), FROUNDNX.H (5): as single, exact back
+            if (((r2 > 1) && (r2 != 4) && (r2 != 5) && (r2 != 8)) || (rm > 4)) {
+                break;
+            }
+            fp_mark_dirty(h);
+            if ((r2 == 4) || (r2 == 5)) {
+                uint32_t r = fround<float>(widen16(unbox16(a)), rm, r2 == 5, &fl), unused = 0;
+                h->f_regs[r_dst] = box16(SF32::is_nan(r) ? 0x7E00 : to_16<float, 5, 10>(r, rm, &unused));
+                h->fcsr |= fl;
+                return;
+            }
+            h->f_regs[r_dst] = box16((r2 == 8) ? to_16<float, 8, 7>(unbox32(a), rm, &fl) :
+                                     r2 ? to_16<double, 5, 10>(a, rm, &fl) : to_16<float, 5, 10>(unbox32(a), rm, &fl));
+            h->fcsr |= fl;
+            return;
+        case 0x61: { // FCVTMOD.W.D (rm RTZ only); its flags are FCVT.W.D's
+            if ((r2 != 8) || (funct3 != RV_RTZ)) {
+                break;
+            }
+            fp_mark_dirty(h);
+            uint64_t v = fcvtmod_w(a, &fl);
+            h->fcsr |= fl;
+            if (r_dst) {
+                h->x_regs[r_dst] = v;
+            }
+            return;
+        }
+        case 0x78: case 0x79: // FLI.S, FLI.D: rs1 selects the constant
+            if (funct3 || (r2 != 1)) {
+                break;
+            }
+            fp_mark_dirty(h);
+            h->f_regs[r_dst] = is_double ? fli_d(r1) : box32(FLI_S[r1]);
+            return;
+        case 0x02: case 0x06: case 0x0A: case 0x0E: { // FADD.H, FSUB.H, FMUL.H, FDIV.H
+            if (rm > 4) {
+                break;
+            }
+            fp_mark_dirty(h);
+            uint16_t x = unbox16(a), y = unbox16(b);
+            uint16_t v = (funct7 == 0x0E) ? div16(x, y, rm, &fl) :
+                         (funct7 == 0x0A) ? fma16(x, y, (x ^ y) & 0x8000, rm, &fl) :
+                                            fma16(x, 0x3C00, y ^ ((funct7 == 0x06) ? 0x8000 : 0), rm, &fl);
+            h->f_regs[r_dst] = box16(v);
+            h->fcsr |= fl;
+            return;
+        }
+        case 0x2E: // FSQRT.H
+            if (r2 || (rm > 4)) {
+                break;
+            }
+            fp_mark_dirty(h);
+            h->f_regs[r_dst] = box16(sqrt16(unbox16(a), rm, &fl));
+            h->fcsr |= fl;
+            return;
+        case 0x62: { // FCVT.W.H, FCVT.WU.H, FCVT.L.H, FCVT.LU.H: through the exact double
+            if ((r2 > 3) || (rm > 4)) {
+                break;
+            }
+            fp_mark_dirty(h);
+            double x = std::bit_cast<double>(from_16<double, 5, 10>(unbox16(a), &fl));
+            uint64_t v = hostfp_to_int(x, rm, &fl, (r2 & 2) ? 64 : 32, !(r2 & 1));
+            h->fcsr |= fl;
+            if (r_dst) {
+                h->x_regs[r_dst] = v;
+            }
+            return;
+        }
+        case 0x6A: { // FCVT.H.W, FCVT.H.WU, FCVT.H.L, FCVT.H.LU
+            if ((r2 > 3) || (rm > 4)) {
+                break;
+            }
+            fp_mark_dirty(h);
+            uint64_t x = h->x_regs[r1];
+            int64_t v = (r2 == 0) ? int32_t(x) : (r2 == 1) ? int64_t(uint32_t(x)) : int64_t(x);
+            bool neg = (r2 != 1) && (r2 != 3) && (v < 0);
+            uint64_t mag = (r2 == 3) ? x : neg ? -uint64_t(v) : uint64_t(v);
+            h->f_regs[r_dst] = box16(mag ? round_half({neg, mag, 0}, rm, &fl) : 0);
+            h->fcsr |= fl;
+            return;
+        }
+        case 0x12: // FSGNJ.H, FSGNJN.H, FSGNJX.H
+            if (funct3 > 2) {
+                break;
+            }
+            fp_mark_dirty(h);
+            h->f_regs[r_dst] = box16(fsgnj<uint16_t>(unbox16(a), unbox16(b), funct3, 0x8000));
+            return;
+        case 0x16: // FMIN.H, FMAX.H; FMINM.H, FMAXM.H (funct3 2, 3)
+            if (funct3 > 3) {
+                break;
+            }
+            fp_mark_dirty(h);
+            h->f_regs[r_dst] = box16(fmin_max16(unbox16(a), unbox16(b), funct3, &fl));
+            h->fcsr |= fl;
+            return;
+        case 0x52: { // FLE.H, FLT.H, FEQ.H; FLEQ.H, FLTQ.H (funct3 4, 5)
+            if ((funct3 == 3) || (funct3 > 5)) {
+                break;
+            }
+            fp_mark_dirty(h);
+            uint32_t x = widen16(unbox16(a)), y = widen16(unbox16(b));
+            uint64_t v = (funct3 > 3) ? zfa_min_max_cmp<float>(x, y, true, funct3 & 1, &fl)
+                                      : fcmp<float>(x, y, funct3, &fl);
+            h->fcsr |= fl;
+            if (r_dst) {
+                h->x_regs[r_dst] = v;
+            }
+            return;
+        }
+        case 0x72: // FMV.X.H (sign-extended), FCLASS.H
+            if ((funct3 > 1) || r2) {
+                break;
+            }
+            if (r_dst) {
+                h->x_regs[r_dst] = funct3 ? fclass16(unbox16(a)) : int64_t(int16_t(uint16_t(a)));
+            }
+            return;
+        case 0x7A: { // FMV.H.X; FLI.H (rs2 1): FLI.S's constants as halves, entry 1 the half minimum normal
+            if (funct3 || (r2 > 1)) {
+                break;
+            }
+            fp_mark_dirty(h);
+            uint32_t unused = 0;
+            h->f_regs[r_dst] = box16(!r2 ? uint16_t(h->x_regs[r1]) : (r1 == 1) ? 0x0400 : (r1 == 31) ? 0x7E00
+                                                             : to_16<float, 5, 10>(FLI_S[r1], RV_RNE, &unused));
+            return;
+        }
+        default: break;
+    }
+    rv64_sys_raise(h, EXC_ILLEGAL_INST, inst);
+}
+
 void rv64_fpu_op(Rv64SysHartState *h, uint32_t inst) {
     if (fp_off(h)) {
         return rv64_sys_raise(h, EXC_ILLEGAL_INST, inst);
@@ -628,9 +1110,9 @@ void rv64_fpu_op(Rv64SysHartState *h, uint32_t inst) {
     uint32_t r1 = bits<19,15>(inst);
     uint32_t r2 = bits<24,20>(inst);
     bool is_double = funct7 & 1; // fmt: 00=S, 01=D
-    // Reject reserved funct3/rs2/funct7 encodings before mutating any FP state.
-    if (!rv64_fpu_op_encoding_ok(funct7, funct3, r2)) {
-        return rv64_sys_raise(h, EXC_ILLEGAL_INST, inst);
+    // Hand the other encodings (other extensions', or reserved) on before mutating any FP state.
+    if (!rv64_fpu_op_encoding_ok(funct7, funct3, r2)) [[unlikely]] {
+        return rv64_fpu_op_ext(h, inst);
     }
     // Arithmetic/convert ops use funct3 as the rounding mode; an illegal mode (reserved static 5/6, or
     // dynamic rm=7 resolving to a reserved frm>4) must trap WITHOUT mutating architectural state, so
@@ -740,6 +1222,21 @@ void rv64_fpu_op(Rv64SysHartState *h, uint32_t inst) {
     h->fcsr |= (fl & 0x1F);
 }
 
+// FMADD.H and the rest (fmt 2), apart from the single and double forms' code
+static void rv64_fpu_fma_h(Rv64SysHartState *h, uint32_t inst, bool neg_product, bool neg_addend) {
+    uint32_t funct3 = bits<14,12>(inst);
+    uint32_t rm = (funct3 == 7) ? ((h->fcsr >> 5) & 7) : funct3;
+    if ((bits<26,25>(inst) != 2) || (rm > 4)) {
+        return rv64_sys_raise(h, EXC_ILLEGAL_INST, inst);
+    }
+    fp_mark_dirty(h);
+    uint32_t fl = 0;
+    uint16_t a = unbox16(h->f_regs[bits<19,15>(inst)]) ^ (neg_product ? 0x8000 : 0);
+    uint16_t c = unbox16(h->f_regs[bits<31,27>(inst)]) ^ (neg_addend ? 0x8000 : 0);
+    h->f_regs[bits<11,7>(inst)] = box16(fma16(a, unbox16(h->f_regs[bits<24,20>(inst)]), c, rm, &fl));
+    h->fcsr |= fl;
+}
+
 void rv64_fpu_fma(Rv64SysHartState *h, uint32_t inst, bool neg_product, bool neg_addend) {
     if (fp_off(h)) {
         return rv64_sys_raise(h, EXC_ILLEGAL_INST, inst);
@@ -747,8 +1244,8 @@ void rv64_fpu_fma(Rv64SysHartState *h, uint32_t inst, bool neg_product, bool neg
     uint32_t fmt = bits<26,25>(inst);
     uint32_t funct3 = bits<14,12>(inst);
     uint32_t rm = (funct3 == 7) ? ((h->fcsr >> 5) & 7) : funct3;
-    if (fmt > 1) {
-        return rv64_sys_raise(h, EXC_ILLEGAL_INST, inst);
+    if (fmt > 1) [[unlikely]] {
+        return rv64_fpu_fma_h(h, inst, neg_product, neg_addend);
     }
     if (rm > 4) {
         return rv64_sys_raise(h, EXC_ILLEGAL_INST, inst);

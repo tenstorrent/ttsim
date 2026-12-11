@@ -32,6 +32,7 @@ static_assert(sizeof(TlbEntry) == 16, "L1 TLB entry must stay 16 bytes");
 #define PMP_A_NAPOT 0x18u
 #define PMP_L 0x80u
 #define PMPADDR_MASK ((1ull << 54) - 1) // pmpaddr holds physical address bits 55:2
+#define HPM_N 11u // mcycle, (time), minstret and the eight event counters, mhpmcounter3-10
 
 struct PmpSeg { // physical addresses [lo, last] whose first matching PMP entry is the same one (or none)
     uint64_t lo;
@@ -70,29 +71,42 @@ struct Rv64SysHartState {
     uint64_t mcounteren;
     uint64_t mcountinhibit;
     uint64_t menvcfg;
+    uint64_t mseccfg;
+    uint64_t seed_count; // Zkr: seed reads so far
     uint64_t stvec;
     uint64_t sscratch;
     uint64_t sepc;
     uint64_t scause;
     uint64_t stval;
     uint64_t satp;
+    uint64_t srmcfg; // Ssqosid
     uint64_t scounteren;
     uint64_t senvcfg;
     uint32_t fcsr;
     uint8_t pmpcfg[PMP_N];
     uint64_t pmpaddr[PMP_N];
-    uint64_t mhpmcounter[32]; // plain storage so OpenSBI's accesses do not trap; not a real performance model.
-    uint64_t mhpmevent[32];
+    // mcycle (0), minstret (2) and mhpmcounter3-10, counted lazily: a counter's value is hpm_base plus how far its
+    // event's count has moved since hpm_snap
+    uint64_t hpm_base[HPM_N];
+    uint64_t hpm_snap[HPM_N];
+    uint8_t hpm_kind[HPM_N]; // what each counts until the next fold (HPM_OFF: nothing)
+    uint64_t mhpmevent[HPM_N];
+    uint64_t hpm_ovf_at; // Sscofpmf: no event counter overflows before this visible count (UINT64_MAX: none will)
+    uint64_t hpm_wake_at; // ... and none of those counting cycles, which count while a WFI waits, before this one
+    uint32_t hpm_filt; // the counting event counters whose mhpmevent sets MINH, SINH or UINH
+    // This hart's instructions are the system's (retired, less WFI's waits) less those run while it wasn't the
+    // active hart: away holds them, up to left_at, the system's count when it last stopped being active
+    uint64_t away;
+    uint64_t left_at;
+    uint64_t ecall_ebreak_count; // ECALL/EBREAK traps: counted in visible_icount, but they do not retire
 
     bool reservation_valid;
-    uint64_t reservation_addr;
-    uint32_t reservation_size;
-    uint64_t reservation_value;
-    uint64_t reservation_paddr;
+    uint64_t reservation_paddr; // the 64-byte block an LR reserved
 
     bool wfi_retired;
     bool wfi_sleeping;
     bool trap_pending;
+    bool faults_as_store; // during CBO.CLEAN/FLUSH/INVAL: their load-like checks raise store faults
     uint64_t trap_npc;
     uint64_t pc_adjust;
     uint64_t irq_deliverable;
@@ -112,6 +126,11 @@ struct Rv64SysHartState {
     uint32_t pmp_nrules; // entries that can match (A != OFF, not an empty TOR range)
     bool pmp_m_fast; // no rule is locked and every rule's bounds are 8-byte aligned: an M-mode access that
                      // doesn't cross an 8-byte boundary can't fail PMP
+    uint64_t stimecmp; // Sstc: with menvcfg.STCE set, mip.STIP is time >= stimecmp
+    bool access_crosses; // the load or store being translated is one page's part of a page-crossing one
+    bool access_atomic; // the access being translated is an LR, SC or AMO
+    uint64_t mmio_va_page; // the virtual page of the last translation to a page outside DRAM
+    uint64_t pm_keep; // the address bits pointer masking keeps for loads and stores now (all ones: none masked)
 };
 
 static inline uint8_t *rv64_dtlb_host(Rv64SysHartState *p_hart, uint64_t vaddr, uint32_t size, bool is_store) {
@@ -135,7 +154,10 @@ bool rv64_sys_store(Rv64SysHartState *p_hart, uint64_t vaddr, const void *src, u
 
 // LR/SC/AMO target check: true only if vaddr translates to DRAM. A device/MMIO target raises an
 // access fault (LR -> load-access, else store/AMO-access); a translation fault sets its own trap.
-bool rv64_sys_atomic_dram(Rv64SysHartState *p_hart, uint64_t vaddr, uint32_t size, bool is_load);
+bool rv64_sys_atomic_dram(Rv64SysHartState *p_hart, uint64_t vaddr, uint32_t size, bool is_load, uint64_t *paddr);
+// A misaligned LR/SC/AMO: an access fault (no atomicity granule), after every page's translation and PMP faults.
+void rv64_sys_atomic_misaligned(Rv64SysHartState *p_hart, uint64_t vaddr, uint32_t size, bool is_load);
+uint64_t rv64_sys_pm_addr(const Rv64SysHartState *p_hart, uint64_t vaddr);
 
 // Physical access used by loaders, device DMA, and page-table walks (no translation, no trap).
 void rv64_phys_read(RvSystem *p_sys, uint64_t paddr, void *dst, uint32_t size);
@@ -147,6 +169,7 @@ void rv64_sys_write_csr(Rv64SysHartState *p_hart, uint32_t csr, uint64_t val, bo
 void rv64_sys_raise(Rv64SysHartState *p_hart, uint64_t cause, uint64_t tval);
 void rv64_sys_xret(Rv64SysHartState *p_hart, bool from_machine);
 void rv64_sys_sfence(Rv64SysHartState *p_hart, uint64_t vaddr, uint64_t asid);
+void rv64_sys_cbo(Rv64SysHartState *p_hart, uint32_t inst, uint64_t vaddr);
 
 RvSystem *rv64_sys_create(uint64_t dram_base, uint64_t dram_size, uint32_t num_harts,
                           uint32_t timer_insns_per_tick);
@@ -155,7 +178,7 @@ void rv64_sys_init_reset_rom(RvSystem *p_sys, uint64_t entry, uint64_t fdt_addr)
 uint64_t rv64_sys_set_fw_dynamic_info(RvSystem *p_sys, uint64_t next_addr);
 uint64_t rv64_sys_reset_rom_base();
 void rv64_sys_pause_yield(Rv64SysHartState *p_hart);
-void rv64_sys_lr_reserve(Rv64SysHartState *p_hart, uint64_t vaddr, uint32_t size);
+void rv64_sys_lr_reserve(Rv64SysHartState *p_hart, uint64_t paddr);
 void rv64_sys_run(RvSystem *p_sys, uint64_t max_insns);
 void rv64_sys_set_disk(RvSystem *p_sys, const char *path, bool persist);
 void rv64_sys_set_irq(RvSystem *p_sys, uint32_t source, bool level);

@@ -25,6 +25,7 @@ riscv_decode_table = [
 
     (32, 0x000F, 0x707F, 'fence'),
     (32, 0x100F, 0x707F, 'fence_i'),
+    (64, 0x200F, 0x707F, 'cbo'),
 
     (32, 0x0013, 0x707F, 'alu_imm<0>'),
     (32, 0x1013, 0x707F, 'alu_imm<1>'),
@@ -106,6 +107,7 @@ riscv_decode_table = [
     (32, 0x5073, 0x707F, 'csrrwi'),
     (32, 0x6073, 0x707F, 'csrrsi'),
     (32, 0x7073, 0x707F, 'csrrci'),
+    (64, 0x4073, 0x707F, 'mop'),
 
     (64, 0x007B, 0x007F, 'custom_3'),
 ]

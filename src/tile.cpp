@@ -11,6 +11,12 @@
 static constexpr uint64_t PCIE_HOST_WINDOW_BASE = 0x800000000ull;
 #endif
 
+static constexpr uint32_t NIU_CFG_0_TILE_CLK_OFF = 1u << 12;
+static constexpr uint32_t NIU_CFG_0_NOC_ID_TRANSLATE_EN = 1u << 14;
+#if TT_ARCH_VERSION == 1
+static constexpr uint32_t NIU_CFG_0_CMD_BUFFER_FIFO_EN = 1u << 16;
+#endif
+
 static uint64_t translate_pci_dma_addr(uint64_t addr, uint32_t size);
 static std::pair<char, uint32_t> coord_to_tile(uint32_t coord);
 static uint32_t tile_to_coord(char tile_type, uint32_t tile_id);
@@ -141,12 +147,13 @@ void base_tile_init(BaseTile *p_tile, uint32_t tile_id) {
     for (uint32_t noc = 0; noc < NUM_NOCS; noc++) {
         p_tile->router_cfg_1[noc] = NONTENSIX_COL_MASK | tensix_harvested_column_mask();
         p_tile->router_cfg_3[noc] = NONTENSIX_ROW_MASK | tensix_harvested_row_mask();
-        p_tile->niu_cfg_0[noc] = NOC_REGS_NIU_CFG_0_RESET_VALUE | (1u << 14);
+        p_tile->niu_cfg_0[noc] = NOC_REGS_NIU_CFG_0_RESET_VALUE | NIU_CFG_0_NOC_ID_TRANSLATE_EN;
+        p_tile->router_cfg_0[noc] = NOC_REGS_ROUTER_CFG_0_RESET_VALUE;
 #if TT_ARCH_VERSION == 1
         // The ARC turns off the clocks of fused-off tiles at boot
         if (((tile_type == 'T') && ((tensix_harvested_column_mask() >> (physical_coord & 63)) & 1)) ||
             ((tile_type == 'E') && !((ETH_LIVE_STATUS_MASK >> tile_id) & 1))) {
-            p_tile->niu_cfg_0[noc] |= 1u << 12;
+            p_tile->niu_cfg_0[noc] |= NIU_CFG_0_TILE_CLK_OFF;
         }
 #endif
 #if TT_ARCH_VERSION == 0
@@ -272,7 +279,8 @@ void t_tile_init(uint32_t tile_id) {
     for (uint32_t tensix_id = 0; tensix_id < std::size(p_tile->tensix); tensix_id++) {
         tensix_init(&p_tile->tensix[tensix_id], tile_id, tensix_id);
     }
-    p_tile->soft_reset_0 = RISCV_DEBUG_REGS_SOFT_RESET_0_RESET_VALUE;
+    // BRISC runs from reset; ttsim starts it held too, as software does before it loads firmware
+    p_tile->soft_reset_0 = RISCV_DEBUG_REGS_SOFT_RESET_0_RESET_VALUE | 0x800;
 }
 
 // Look up the inter-chip Ethernet peer of (current chip, tile_id). Returns false when
@@ -328,6 +336,9 @@ void e_tile_init(uint32_t tile_id) {
     // Queue 2 has zero values for all of the following registers
     p_tile->eth_txq_control[0] = ETH_TXQ_CONTROL_RESET_VALUE;
     p_tile->eth_txq_control[1] = ETH_TXQ_CONTROL_RESET_VALUE;
+    for (uint32_t i = 0; i < ETH_NUM_TX_RX_QUEUES; i++) {
+        p_tile->eth_txq_local_seq_update_timeout[i] = ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT_RESET_VALUE;
+    }
     p_tile->eth_mac_rx_addr_routing = ETH_CTRL_REGS_MAC_RX_ADDR_ROUTING_RESET_VALUE;
     p_tile->eth_rxq_control[0] = ETH_RXQ_CONTROL_RESET_VALUE;
     p_tile->eth_rxq_control[1] = ETH_RXQ_CONTROL_RESET_VALUE;
@@ -442,8 +453,8 @@ static uint32_t chip_id_to_coord(uint32_t chip_id) {
     TTSIM_UNREACHABLE("chip id has no matching coord %d", chip_id);
 }
 
-static constexpr uint32_t ETH_FW_ROUTE_TABLE_ADDR = 0x14D00; // must match eth fw
-static constexpr uint32_t ETH_FW_BCAST_TABLE_ADDR = 0x14F00; // must match eth fw
+static constexpr uint32_t ETH_FW_ROUTE_TABLE_ADDR = 0x15140; // must match eth fw
+static constexpr uint32_t ETH_FW_BCAST_TABLE_ADDR = 0x15200; // must match eth fw
 static void eth_fw_write_topology_tables(uint32_t tile_id) {
     uint8_t *sram = &g_e_tiles[tile_id].sram[0];
     uint32_t n = 0;
@@ -497,7 +508,7 @@ static void wh_x2_eth_link_init(uint32_t tile_id) {
         return;
     }
     constexpr uint32_t eth_fw_base = 0x13000;
-    constexpr uint32_t eth_fw_scratch_base = 0x14800;
+    constexpr uint32_t eth_fw_scratch_base = 0x15000;
     EthTile *p_tile = &g_e_tiles[tile_id];
     uint32_t remote_chip_id = 0;
     uint32_t remote_eth_id = 0;
@@ -530,6 +541,7 @@ static void wh_x2_eth_link_init(uint32_t tile_id) {
 #endif
 
 #if TT_ARCH_VERSION == 1
+static constexpr uint32_t eth_fw_base = 0x76000; // must match fw/eth/rules.py
 // Boot the mock eth base FW
 static void bh_eth_link_init(uint32_t tile_id) {
     if (g_num_chips == 1) {
@@ -538,7 +550,6 @@ static void bh_eth_link_init(uint32_t tile_id) {
     EthTile *p_tile = &g_e_tiles[tile_id];
     uint32_t remote_chip = 0, remote_eth = 0;
     bool peered = eth_peer(tile_id, &remote_chip, &remote_eth);
-    constexpr uint32_t eth_fw_base = 0x76000; // must match fw/eth/rules.py
     constexpr uint32_t eth_fw_peer_flag = 0x75FFC; // must match fw/eth/bh_eth_fw.c
     static_assert(eth_fw_base + sizeof(eth_fw_blob) <= 0x7CC00); // fw fits below boot_results
     memcpy(&p_tile->sram[eth_fw_base], eth_fw_blob, sizeof(eth_fw_blob));
@@ -889,6 +900,7 @@ static void riscv_tdma_regs_wr32(uint32_t tile_id, uint32_t offset, uint32_t dat
             memcpy(p_tile->ncrisc_iram, &p_tile->sram[src_addr * 16], size * 16);
             break;
         }
+        RISCV_TDMA_REGS_STATUS_CASES() break; // discards stores, so they can fill the store queue to order memory operations
 #endif
         RISCV_TDMA_REGS_CLK_GATE_EN_CASES() break;
         RISCV_TDMA_REGS_WR_DEFAULT_CASES()
@@ -1157,7 +1169,7 @@ uint32_t remap_virtual_coordinate(const BaseTile *base_tile, uint32_t noc_instan
 #if TT_ARCH_VERSION == 0
     TTSIM_ASSERT(coord <= 0xFFF, "coord=0x%x", coord);
     TTSIM_VERIFY((coord_x < 32) && (coord_y < 32), UnsupportedFunctionality, "virtual coordinate %d,%d", coord_x, coord_y);
-    if (base_tile->niu_cfg_0[noc_instance] & (1u << 14)) {
+    if (base_tile->niu_cfg_0[noc_instance] & NIU_CFG_0_NOC_ID_TRANSLATE_EN) {
         coord_x = noc_translation_table_get(base_tile->noc_translation_x[noc_instance], coord_x);
         coord_y = noc_translation_table_get(base_tile->noc_translation_y[noc_instance], coord_y);
     } else {
@@ -1172,7 +1184,7 @@ uint32_t remap_virtual_coordinate(const BaseTile *base_tile, uint32_t noc_instan
 #elif TT_ARCH_VERSION == 1
     TTSIM_ASSERT(coord <= 0xFFF, "coord=0x%x", coord);
     TTSIM_VERIFY((coord_x < 32) && (coord_y < 32), UnsupportedFunctionality, "virtual coordinate %d,%d", coord_x, coord_y);
-    if (base_tile->niu_cfg_0[noc_instance] & (1u << 14)) {
+    if (base_tile->niu_cfg_0[noc_instance] & NIU_CFG_0_NOC_ID_TRANSLATE_EN) {
         uint32_t virtual_x = coord_x;
         uint32_t virtual_y = coord_y;
         if (!(base_tile->noc_id_translate_row_mask[noc_instance] & (1u << virtual_y))) {
@@ -1324,7 +1336,7 @@ static uint32_t noc_regs_rd32(uint32_t tile_id, uint32_t noc_instance, uint32_t 
             // doesn't overlap them) and show the FIFOs as before that store, e.g. 0 right after the enable unless
             // software reads the register back or fences first. We apply stores in order, one of the legal outcomes;
             // not checked.
-            if (!bits<16,16>(p_tile->base.niu_cfg_0[noc_instance])) {
+            if (!(p_tile->base.niu_cfg_0[noc_instance] & NIU_CFG_0_CMD_BUFFER_FIFO_EN)) {
                 return 0;
             }
             // Software may now issue 16 requests on each command buffer before it reads this again (noc_regs_wr32)
@@ -1334,6 +1346,8 @@ static uint32_t noc_regs_rd32(uint32_t tile_id, uint32_t noc_instance, uint32_t 
             return 0x10101010;
         NOC_REGS_NOC_CMD_BUF_OVFL_CASES()
             return 0;
+        NOC_REGS_NOC_BRCST_EXCLUDE_CASES()
+            return 0; // the only value noc_regs_wr32 takes
 #endif
         NOC_REGS_NIU_MST_ATOMIC_RESP_RECEIVED_CASES() return p_tile->niu_mst_atomic_resp_received[noc_instance];
         NOC_REGS_NIU_MST_WR_ACK_RECEIVED_CASES() return p_tile->niu_mst_wr_ack_received[noc_instance];
@@ -1586,6 +1600,12 @@ static void noc_cmd_ctrl(uint32_t tile_id, uint32_t noc_instance, uint32_t cmd_b
             p_tile->niu_mst_posted_wr_req_sent[noc_instance]++;
         }
     } else { // read
+#if TT_ARCH_VERSION == 1
+        // A Tensix tile's NIU answers a zero-length read to a 64B-aligned dst_addr with data flits that never end:
+        // the initiator's L1 is overwritten from dst_addr upward and that NIU takes no other read, until reset.
+        TTSIM_VERIFY((noc_at_len_be != 0) || (src_tile_type != 'T') || (dst_addr & 63), UndefinedBehavior,
+            "read: noc_at_len_be=0 with a 64B-aligned dst_addr=0x%llx never completes", dst_addr);
+#endif
         TTSIM_VERIFY((noc_at_len_be >= 1) && (noc_at_len_be <= NOC_MAX_PACKET_SIZE), UnsupportedFunctionality, "read: noc_at_len_be=%d", noc_at_len_be);
         TTSIM_VERIFY(dst_tile_type == tile_type, UnsupportedFunctionality, "read: dst_tile_type=%c", dst_tile_type);
         TTSIM_VERIFY(dst_tile_id == tile_id, UnsupportedFunctionality, "read: dst_tile_id=0x%x", dst_tile_id); // read must be to current tile
@@ -1629,10 +1649,14 @@ static void noc_regs_wr32(uint32_t tile_id, uint32_t noc_instance, uint32_t offs
             p_tile->noc_targ_addr_lo[noc_instance][cmd_buf] = data;
             break;
         NOC_REGS_NOC_TARG_ADDR_MID_CASES()
+            TTSIM_VERIFY(!(data & ~NOC_REGS_NOC_TARG_ADDR_MID_WRITE_MASK), NonContractualBehavior,
+                "noc_targ_addr_mid=0x%x: the NIU keeps only 0x%08x", data, NOC_REGS_NOC_TARG_ADDR_MID_WRITE_MASK);
             p_tile->noc_targ_addr_mid[noc_instance][cmd_buf] = data;
             break;
 #if TT_ARCH_VERSION >= 1
         NOC_REGS_NOC_TARG_ADDR_HI_CASES()
+            TTSIM_VERIFY(!(data & ~NOC_REGS_NOC_TARG_ADDR_HI_WRITE_MASK), NonContractualBehavior,
+                "noc_targ_addr_hi=0x%x: the NIU keeps only 0x%08x", data, NOC_REGS_NOC_TARG_ADDR_HI_WRITE_MASK);
             p_tile->noc_targ_addr_hi[noc_instance][cmd_buf] = data;
             break;
 #endif
@@ -1640,10 +1664,14 @@ static void noc_regs_wr32(uint32_t tile_id, uint32_t noc_instance, uint32_t offs
             p_tile->noc_ret_addr_lo[noc_instance][cmd_buf] = data;
             break;
         NOC_REGS_NOC_RET_ADDR_MID_CASES()
+            TTSIM_VERIFY(!(data & ~NOC_REGS_NOC_RET_ADDR_MID_WRITE_MASK), NonContractualBehavior,
+                "noc_ret_addr_mid=0x%x: the NIU keeps only 0x%08x", data, NOC_REGS_NOC_RET_ADDR_MID_WRITE_MASK);
             p_tile->noc_ret_addr_mid[noc_instance][cmd_buf] = data;
             break;
 #if TT_ARCH_VERSION >= 1
         NOC_REGS_NOC_RET_ADDR_HI_CASES()
+            TTSIM_VERIFY(!(data & ~NOC_REGS_NOC_RET_ADDR_HI_WRITE_MASK), NonContractualBehavior,
+                "noc_ret_addr_hi=0x%x: the NIU keeps only 0x%08x", data, NOC_REGS_NOC_RET_ADDR_HI_WRITE_MASK);
             p_tile->noc_ret_addr_hi[noc_instance][cmd_buf] = data;
             break;
 #endif
@@ -1673,7 +1701,7 @@ static void noc_regs_wr32(uint32_t tile_id, uint32_t noc_instance, uint32_t offs
             // what software knows instead: no more requests than the last CMD_BUF_AVAIL read showed room for
             // (NOC_CMD_CTRL reads idle while requests still wait in the FIFO, so polling it doesn't count). ttsim-perf
             // checks the FIFO it models.
-            if (bits<16,16>(p_tile->base.niu_cfg_0[noc_instance])) {
+            if (p_tile->base.niu_cfg_0[noc_instance] & NIU_CFG_0_CMD_BUFFER_FIFO_EN) {
                 TTSIM_VERIFY(p_tile->noc_fifo_room[noc_instance][cmd_buf], UndefinedBehavior,
                     "NOC_CMD_CTRL with command buffer %d's FIFO possibly full: more requests than the last CMD_BUF_AVAIL read showed room for",
                     cmd_buf);
@@ -1696,7 +1724,7 @@ static void noc_regs_wr32(uint32_t tile_id, uint32_t noc_instance, uint32_t offs
         NOC_REGS_NIU_CFG_0_CASES()
 #if (TT_ARCH_VERSION == 1)
             // FIFOs coming on are empty: ttsim leaves no entries behind with them off
-            if (bits<16,16>(data & ~p_tile->base.niu_cfg_0[noc_instance])) {
+            if (data & ~p_tile->base.niu_cfg_0[noc_instance] & NIU_CFG_0_CMD_BUFFER_FIFO_EN) {
                 for (uint32_t buf = 0; buf < NUM_NOC_CMD_BUFS; buf++) {
                     p_tile->noc_fifo_room[noc_instance][buf] = 16;
                 }
@@ -1917,9 +1945,8 @@ static std::pair<bool, uint32_t> tensix_pc_buf_rd32(uint32_t tile_id, uint32_t r
             }
 #if TT_ARCH_VERSION == 0
             // An idle thread's STALLWAIT on its own units has been released, though a SEMWAIT may still be latched
-            // Not checked: one with a condition on shared state (C8..C12) may still be latched, so a SEMWAIT after
-            // this load can replace it unless that STALLWAIT's block mask has B1. And ttsim holds the thread at an
-            // unmet STALLWAIT, so this load waits for it to be met, where the hardware latches the wait and returns
+            // Not checked: one whose condition on shared state (C8..C12) is never met holds the thread forever, where
+            // a SEMWAIT after this load replaces it unless that STALLWAIT's block mask has B1
             if (!p_tile->tensix[tensix_id].wait_sems[pipe]) {
                 p_tile->tensix[tensix_id].wait_block[pipe] = 0;
             }
@@ -1956,7 +1983,8 @@ static bool tensix_pc_buf_wr32(uint32_t tile_id, uint32_t riscv_id, uint32_t off
                 p_tensix->sem[sem_index]--;
             } else {
                 TTSIM_VERIFY(!data, UnsupportedFunctionality, "sem%d: data=0x%x", sem_index, data);
-                TTSIM_VERIFY(p_tensix->sem[sem_index] < 15, NonContractualBehavior, "sem%d overflow", sem_index);
+                TTSIM_VERIFY(p_tensix->sem[sem_index] < p_tensix->sem_max[sem_index], NonContractualBehavior,
+                    "sem%d overflow: sem=%d sem_max=%d", sem_index, p_tensix->sem[sem_index], p_tensix->sem_max[sem_index]);
                 p_tensix->sem[sem_index]++;
             }
             break;
@@ -2009,6 +2037,7 @@ static uint32_t eth_txq_regs_rd32(uint32_t tile_id, uint32_t offset) {
         case ETH_TXQ_CMD: return p_tile->eth_txq_cmd[queue_id];
 #if TT_ARCH_VERSION == 1
         case ETH_TXQ_STATUS: return p_tile->eth_txq_status[queue_id];
+        case ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT: return p_tile->eth_txq_local_seq_update_timeout[queue_id];
 #endif
         default: TTSIM_ERROR(UnimplementedFunctionality, "offset=0x%x", offset);
     }
@@ -2102,6 +2131,9 @@ static void eth_txq_regs_wr32(uint32_t tile_id, uint32_t offset, uint32_t data) 
         case ETH_TXQ_DATA_PACKET_ACCEPT_AHEAD:
             break;
 #if TT_ARCH_VERSION == 1
+        case ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT: // the keepalive period; ttsim's links send no keepalives
+            p_tile->eth_txq_local_seq_update_timeout[queue_id] = data;
+            break;
         case ETH_TXQ_TXPKT_CFG_SEL_SW:
             TTSIM_VERIFY((data & 15) < ETH_NUM_TX_HEADER_TABLE_ENTRIES, UnsupportedFunctionality, "eth_txq_txpkt_cfg_sel_sw=0x%x", data);
             TTSIM_VERIFY(((data >> 4) & 15) < ETH_NUM_TX_HEADER_TABLE_ENTRIES, UnsupportedFunctionality, "eth_txq_txpkt_cfg_sel_sw=0x%x", data);
@@ -2468,6 +2500,16 @@ std::pair<bool, uint32_t> tile_mmio_rd32(char tile_type, uint32_t tile_id, uint3
     }
 }
 
+#if TT_ARCH_VERSION == 1
+// Dst's fp16/bf16 reads are the only 16-bit MMIO loads software makes (other chips refuse them all)
+std::pair<bool, uint32_t> tile_mmio_rd16(char tile_type, uint32_t tile_id, uint32_t riscv_id, uint64_t addr) {
+    TTSIM_VERIFY((tile_type == 'T') && (addr >= TENSIX_DST_BASE) && (addr <= TENSIX_DST_LIMIT), UnsupportedFunctionality,
+        "16-bit MMIO loads outside Dst: addr=0x%llx", addr);
+    auto [done, data] = tile_mmio_rd32(tile_type, tile_id, riscv_id, addr & ~uint64_t(3));
+    return {done, (data >> (8 * (addr & 3))) & 0xFFFF};
+}
+#endif
+
 std::pair<bool, uint64_t> tile_mmio_rd64(char tile_type, uint32_t tile_id, uint32_t riscv_id, uint64_t addr) {
     if (tile_type == 'T') {
         return t_tile_mmio_rd64(tile_id, riscv_id, addr);
@@ -2480,6 +2522,13 @@ bool tile_mmio_wr32(char tile_type, uint32_t tile_id, uint32_t riscv_id, uint64_
     if (tile_type == 'T') {
         return t_tile_mmio_wr32(tile_id, riscv_id, addr, data);
     } else if (tile_type == 'E') {
+#if TT_ARCH_VERSION == 1
+        NOC_REGS_SWITCH(addr - NOC0_REGS_BASE) { // E0's base fw waits on NoC 0 NIU counters
+            NOC_REGS_NOC_CMD_CTRL_CASES()
+                TTSIM_VERIFY((riscv_id != 1) || (g_e_tiles[tile_id].ierisc_reset_pc != eth_fw_base) || !ttsim_rv32_get_core_active('E', tile_id, 0), UndefinedBehavior,
+                    "RISCV E1 issued a NoC 0 request on eth tile %u: E1 issues NoC requests on NoC 1 only while the base firmware runs on E0", tile_id);
+        }
+#endif
         return e_tile_mmio_wr32(tile_id, addr, data);
     } else {
         TTSIM_UNREACHABLE("tile_type=%c", tile_type);
@@ -2806,10 +2855,10 @@ static void arc_tile_wr_bytes(uint64_t addr, const void *p, uint32_t size) {
 }
 
 #if TT_ARCH_VERSION == 1
-// A tile whose clock is off (NIU_CFG_0 bit 12 of either NIU) answers only its NIU and router registers; any other
+// A tile whose clock is off (NIU_CFG_0_TILE_CLK_OFF in either NIU) answers only its NIU and router registers; any other
 // request is never answered, and its sender hangs
 static void check_tile_clock_on(const BaseTile *p_base, char tile_type, uint32_t tile_id, uint64_t addr) {
-    bool clock_off = (p_base->niu_cfg_0[0] | p_base->niu_cfg_0[1]) & (1u << 12);
+    bool clock_off = (p_base->niu_cfg_0[0] | p_base->niu_cfg_0[1]) & NIU_CFG_0_TILE_CLK_OFF;
     TTSIM_VERIFY(!clock_off || ((addr >= NOC0_REGS_BASE) && (addr <= NOC1_REGS_LIMIT)), UndefinedBehavior,
         "tile=%c%d addr=0x%llx: the tile's clock is off", tile_type, tile_id, addr);
 }
@@ -2842,8 +2891,8 @@ void tile_rd_bytes(uint32_t coord, uint64_t addr, void *p, uint32_t size) {
 #elif TT_ARCH_VERSION == 1
         // The top 16 MiB below 4 GiB is the NIU register range, not GDDR; the address page picks the NIU
         if ((addr >= DRAM_CHANNEL_SIZE) && (addr < 0x100000000ull)) {
-            bool node_id_0 = (addr == NOC0_REGS_BASE + NOC_REGS_NOC_NODE_ID);
-            bool node_id_1 = (addr == NOC1_REGS_BASE + NOC_REGS_NOC_NODE_ID);
+            bool node_id_0 = (addr == NOC0_REGS_BASE + NOC_REGS_NOC_NODE_ID(0));
+            bool node_id_1 = (addr == NOC1_REGS_BASE + NOC_REGS_NOC_NODE_ID(0));
             TTSIM_VERIFY((node_id_0 || node_id_1) && (size == 4), UnimplementedFunctionality,
                 "dram niu addr=0x%llx size=%d", addr, size);
             mem_wr<uint32_t>(p, noc_node_id(node_id_1, coord));

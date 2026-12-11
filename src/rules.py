@@ -70,8 +70,9 @@ def rules(ctx):
 
         target = f'_out/{chip}/tile_regs.h'
         script = 'tile_gen_regs.py'
-        dep = f'../data/{chip}/tile_regs.json'
-        ctx.rule(target, [script, dep], cmd=['python3', script, '--chip', chip, '--out', target])
+        deps = [f'../data/{chip}/tile_regs.json']
+        args = ['--tile', deps[0]]
+        ctx.rule(target, [script] + deps, cmd=['python3', script, *args, '--out', target])
         chip_gen_h_files[chip] += [target]
 
     # Everything but sim.cpp, which holds the chip count, is built once per chip and shared by its configs.

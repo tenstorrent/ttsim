@@ -72,7 +72,22 @@ extern void eth_yield_entry(void);
 #define CMD_DATA_BLOCK_DRAM 0x10u // block source/dest is host DRAM
 #define CMD_BROADCAST 0x80u // multicast the (host-DRAM) block to the tensix grid of every targeted chip
 #define CMD_ORDERED 0x1000u // ordering hint; satisfied by our synchronous, in-order delivery (masked off before matching)
-#define BROADCAST_HEADER_SIZE 32 // grid/chip-mask header prefixing the broadcast payload (ignored: we hit all tensix)
+#define BROADCAST_HEADER_SIZE 32 // header prefixing the broadcast payload: which chips, rows and columns to write
+// Broadcast header, eight words, as UMD's EthernetBroadcast builds them. Words 0-2 are the inverted rack/shelf
+// selection (rack 0 / shelf 0 alone is {~1, ~0, ~0}); word 3 is the inverted chip mask, one bit per chip at 8 * x + y
+// of its chip coordinate (chip (1,0) is ~(1 << 8)); word 4 holds the rows to exclude in bits 0-14 and the columns in
+// 16-25, as NOC0 indices. With its bit 15 set they are translated indices in UMD's encoding (rows 0, 6, 1-5, 7-11 are
+// translated y 16-27; columns 0, 5, 1-4, 6-9 translated x 16-25), applied after the chip's harvesting translation by
+// multicasting in translated coordinates. That reading is inferred from UMD's encoding, not confirmed on silicon: it is
+// the only one under which UMD's translated rectangles reach their targets on a harvested chip.
+#define BCAST_HDR_CHIPS 12
+#define BCAST_HDR_EXCL 16
+#define BCAST_EXCL_ROWS(excl) ((excl) & 0x7FFFu)
+#define BCAST_EXCL_COLS(excl) (((excl) >> 16) & 0x3FFu)
+#define BCAST_EXCL_TRANSLATED (1u << 15)
+#define TENSIX_ROW_MASK 0xFBEu // NOC0 rows 1-5 and 7-11
+// NODE_INFO word the sim writes on each linked eth core: this chip's coordinate, x in bits 23:16, y in 31:24.
+#define NODE_INFO_LOCAL_ADDR 0x1108
 // Per-slot L1 block staging the host/fw use for CMD_DATA_BLOCK payloads.
 #define ETH_ROUTING_DATA_BUFFER_ADDR 0x12000
 #define MAX_L1_BLOCK_SIZE 1024
@@ -92,13 +107,10 @@ extern void eth_yield_entry(void);
 #define NOC_AT_LEN_BE 0x20
 #define NOC_CMD_CTRL 0x28
 #define NOC_NODE_ID 0x2C
+#define NOC_ROUTER_CFG_3 0x110 // harvested and non-tensix NOC0 rows
 #define NOC_CTRL_WR_POSTED 0x2u // bit1 = write request (posted)
 #define NOC_CTRL_RD_NONPOSTED 0x10u // bit4 = nonposted; read otherwise (bit1 clear)
 #define NOC_CTRL_MCAST 0x122u // bit1 write | bit5 multicast | bit8 path-reserve (posted)
-// WH tensix grid rectangle in NOC0 coords, x=1..9 (packed x|y<<6). The multicast skips the non-tensix
-// col 5 / row 6 via the eth core's router_cfg, so it lands on exactly the 80 tensix cores.
-#define TENSIX_GRID_START (1u | (1u << 6))
-#define TENSIX_GRID_END (9u | (11u << 6))
 #define NOC_MAX_PACKET_SIZE 8192u  // max bytes per NOC transaction (WH)
 #define RISCV_LOCAL_MEM_BASE 0xFFB00000u // targets at/above this are MMIO: NOC reads capped at 4 bytes
 
@@ -107,6 +119,11 @@ extern void eth_yield_entry(void);
 // the sim inspecting the remote queue and guessing the topology the fw would misroute.
 #define ETH_FW_SIM_ERROR_ADDR 0xFFB12FF0u
 #define ETH_ERR_UNROUTABLE 1u // remote-queue target chip not reachable in a single eth hop from this chip
+#define ETH_ERR_BCAST_RACK_SHELF 2u // broadcast header selects something other than rack 0 / shelf 0 alone
+#define ETH_ERR_BCAST_CHIP 3u // broadcast chip mask names no chip, or one neither this chip nor in BCAST_ROUTE_TABLE
+#define ETH_ERR_BCAST_GRID 4u // broadcast includes a non-tensix row/column, tensix rows or columns that are not contiguous, or harvested translated rows
+#define ETH_ERR_BCAST_NO_COORD 5u // broadcast posted on an eth core without a link, so it has no NODE_INFO coordinate
+#define ETH_ERR_BCAST_SHORT 6u // broadcast block shorter than its 32-byte header
 
 #define NCRISC_WR_CMD_BUF 0u
 #define NCRISC_RD_CMD_BUF 1u
@@ -128,25 +145,25 @@ extern void eth_yield_entry(void);
 
 // Routing scratch in this core's L1 (16-byte aligned; only used under ETH_FW_FEATURE_ROUTING). Each
 // core receives forwarded requests/acks from its link peer here and stages its own sends. The whole fw
-// -- code (0x13000-0x14800), this scratch, and the stack (top ETH_FW_STACK_TOP=0x18000) -- lives in
+// -- code (0x13000-0x15000), this scratch, and the stack (top ETH_FW_STACK_TOP=0x18000) -- lives in
 // tt-metal's ROUTING_FW_RESERVED region (0x11000-0x18000), above UMD's tunnel queues/buffer at 0x11000.
-#define SEND_SEQ_ADDR 0x14810 // sender: next link sequence number
-#define LAST_RECV_SEQ_ADDR 0x14814 // receiver: last processed inbox sequence number
+#define SEND_SEQ_ADDR 0x15010 // sender: next link sequence number
+#define LAST_RECV_SEQ_ADDR 0x15014 // receiver: last processed inbox sequence number
 // route_my_peer() / route_my_index(), cached at boot: the sim writes ROUTE_TABLE once, before the fw runs.
-#define MY_PEER_ADDR 0x14818
-#define MY_INDEX_ADDR 0x1481C
-#define REQ_INBOX_ADDR 0x14900 // peer -> me: forwarded remote-queue requests
-#define RESP_INBOX_ADDR 0x14A00 // peer -> me: acks / read responses
-#define OUTBOX_ADDR 0x14B00 // me -> peer: staged header packet
-#define NOC_STAGE_ADDR 0x14C00 // receiver: single-word NOC source, alignment-matched to the target
+#define MY_PEER_ADDR 0x15018
+#define MY_INDEX_ADDR 0x1501C
+#define REQ_INBOX_ADDR 0x15040 // peer -> me: forwarded remote-queue requests
+#define RESP_INBOX_ADDR 0x15080 // peer -> me: acks / read responses
+#define OUTBOX_ADDR 0x150C0 // me -> peer: staged header packet
+#define NOC_STAGE_ADDR 0x15100 // receiver: single-word NOC source, alignment-matched to the target
 // Max bytes staged in a block buffer per transfer -- bounds BLOCK_BUF / NOC_BLOCK_STAGE so the fw's code,
 // scratch, and stack all fit in the 20KB above 0x13000. DRAM/block transfers chunk to this; larger
 // requests are split into multiple chunks.
 #define ETH_BLOCK_CHUNK 4096u
 // A block write lands in the peer's BLOCK_BUF at (target & 15), a block read at (target & 63), so the receiver
 // NOC-accesses the target in place.
-#define BLOCK_BUF_ADDR 0x15600 // block payload staged for / landed from the link (holds an ETH_BLOCK_CHUNK)
-#define NOC_BLOCK_STAGE_ADDR 0x16700 // block/broadcast NOC source realigned to the target, when the source is not
+#define BLOCK_BUF_ADDR 0x15500 // block payload staged for / landed from the link (holds an ETH_BLOCK_CHUNK)
+#define NOC_BLOCK_STAGE_ADDR 0x16540 // block/broadcast NOC source realigned to the target, when the source is not
 // A host broadcast payload follows a 32-byte header, so its fixed read/link slot is 32 mod 64. The ERISC
 // that issues a multicast copies the payload to the NOC stage at the destination's mod-16 offset.
 #define BCAST_READ_ADDR (BLOCK_BUF_ADDR + BROADCAST_HEADER_SIZE)
@@ -158,24 +175,24 @@ extern void eth_yield_entry(void);
 // forwarded over the on-chip NOC to that egress core; the egress does the single eth hop and returns the
 // reply. The sim writes ROUTE_TABLE (per active eth core): count, then {peer chip mesh coord, that core's
 // NOC coord} per active local eth core -- used to find the egress core (or confirm I peer the target).
-#define ROUTE_TABLE_ADDR 0x14D00
+#define ROUTE_TABLE_ADDR 0x15140
 // Broadcast forward table (count, then one mesh coord each): the distinct tunneled-remote peer chips this
 // chip must forward an eth broadcast to. UMD posts a broadcast per MMIO group, so MMIO-sibling peers are
 // hit by the host directly and excluded; only the eth-tunneled remotes need forwarding from here.
-#define BCAST_ROUTE_TABLE_ADDR 0x14F00
+#define BCAST_ROUTE_TABLE_ADDR 0x15200
 // Egress inbox: one request slot per potential ingress core (indexed by the ingress's route-table index).
-#define RELAY_REQ_BASE 0x15000
+#define RELAY_REQ_BASE 0x15280
 #define RELAY_SLOT_SIZE 0x20
-#define RELAY_LAST_SEQ_BASE 0x15400 // egress: per-ingress last-serviced seq (0 until first relay)
-#define RELAY_RESP_ADDR 0x15500     // ingress: reply slot the egress writes back {seq, data}
-#define RELAY_SEND_SEQ_ADDR 0x15510 // ingress: next relay sequence number (per ingress core)
-#define RELAY_WAIT_ADDR 0x15514     // ingress: 1 while a posted relay awaits its reply (non-blocking)
+#define RELAY_LAST_SEQ_BASE 0x15480 // egress: per-ingress last-serviced seq (0 until first relay)
+#define RELAY_RESP_ADDR 0x154C0     // ingress: reply slot the egress writes back {seq, data}
+#define RELAY_SEND_SEQ_ADDR 0x154D0 // ingress: next relay sequence number (per ingress core)
+#define RELAY_WAIT_ADDR 0x154D4     // ingress: 1 while a posted relay awaits its reply (non-blocking)
 // Egress: nonzero once a sibling has posted to any slot; the egress clears it and scans its slots, keeping
 // its idle poll short however many siblings it has.
-#define RELAY_DOORBELL_ADDR 0x15520
+#define RELAY_DOORBELL_ADDR 0x154E0
 // Ingress landing buffer for a relayed block read. Distinct from BLOCK_BUF because the ingress keeps
 // using BLOCK_BUF for its receiver/egress roles while the relay is in flight, and would clobber it.
-#define RELAY_RESP_BLOCK_ADDR 0x17740
+#define RELAY_RESP_BLOCK_ADDR 0x17580
 _Static_assert((BCAST_CHUNK & 63u) == 0, "broadcast chunks must preserve host and destination alignment");
 _Static_assert(BCAST_READ_ADDR + BCAST_CHUNK <= NOC_BLOCK_STAGE_ADDR, "broadcast read and NOC stages overlap");
 _Static_assert(NOC_BLOCK_STAGE_ADDR + 15u + BCAST_CHUNK <= RELAY_RESP_BLOCK_ADDR,
@@ -195,6 +212,14 @@ _Static_assert(RELAY_RESP_BLOCK_ADDR + 63u + MAX_L1_BLOCK_SIZE <= 0x18000u - 102
 #define RLY_DATA 20
 #define RLY_INGRESS 24 // ingress core's NOC coord (reply + block-buffer target)
 #define RLY_BLOCK 28   // ingress L1 block-buffer addr (block-write source / block-read dest)
+_Static_assert((NOC_STAGE_ADDR + 64u) <= ROUTE_TABLE_ADDR, "NOC stage overlaps the route table");
+// The route tables and relay slots hold one entry per eth core.
+#define ETH_CORES_PER_CHIP 16u // WH
+_Static_assert((ROUTE_TABLE_ADDR + 4u + (ETH_CORES_PER_CHIP * 8u)) <= BCAST_ROUTE_TABLE_ADDR, "route table overlaps broadcast table");
+_Static_assert((BCAST_ROUTE_TABLE_ADDR + 4u + (ETH_CORES_PER_CHIP * 4u)) <= RELAY_REQ_BASE, "broadcast table overlaps relay slots");
+_Static_assert((RELAY_REQ_BASE + (ETH_CORES_PER_CHIP * RELAY_SLOT_SIZE)) <= RELAY_LAST_SEQ_BASE, "relay slots overlap their seqs");
+_Static_assert((RELAY_LAST_SEQ_BASE + (ETH_CORES_PER_CHIP * 4u)) <= RELAY_RESP_ADDR, "relay seqs overlap the reply slot");
+_Static_assert((RELAY_DOORBELL_ADDR + 4u) <= BLOCK_BUF_ADDR, "relay doorbell overlaps the block buffer");
 
 // Link packet (32 bytes, 16-aligned). seq is nonzero and monotonically increasing per sender.
 #define PKT_SEQ 0
@@ -211,7 +236,7 @@ _Static_assert(RELAY_RESP_BLOCK_ADDR + 63u + MAX_L1_BLOCK_SIZE <= 0x18000u - 102
 #define OP_BLOCK_WRITE 5u // block write; the block precedes this header at BLOCK_BUF
 #define OP_BLOCK_READ 6u // block read; PKT_SIZE bytes wanted
 #define OP_BLOCK_RESP 7u // block read done; the block precedes this header at BLOCK_BUF
-#define OP_BROADCAST 8u // multicast the accompanying block (staged at BCAST_READ) to the receiver's tensix grid
+#define OP_BROADCAST 8u // multicast the block (staged at BCAST_READ) to the tensix grid minus PKT_ADDR_MID (header word 4)
 // Relay-internal ops (RLY_OP only, never sent as a link packet): the egress streams host DRAM itself.
 #define OP_DRAM_WRITE 9u  // egress streams a host-DRAM block to its link peer's DRAM
 #define OP_DRAM_READ 10u  // egress block-reads its link peer into the host window
@@ -355,21 +380,82 @@ static void noc_get(uint32_t coord, uint32_t src, uint32_t dst, uint32_t size) {
     noc_read(src, coord << 4, dst, size);
 }
 
-// Stream the host-DRAM broadcast payload (past its 32-byte header) in chunks, multicasting each to this
-// chip's tensix grid. `tag` is the host-window offset of the block; `sys_lo` the per-tensix L1 dest.
-static void bcast_to_grid(uint32_t sys_lo, uint32_t tag, uint32_t payload) {
+// Translated range (first | last << 6) of the tensix rows or columns set in `incl`, taken in bit order from bit 1 up to
+// `end` without the non-tensix bit `gap` (row 6 or column 5); 0 if there are none. The non-tensix bits 0 and `gap` must
+// be clear and the included ones one contiguous run.
+static uint32_t bcast_span(uint32_t incl, uint32_t gap, uint32_t end) {
+    uint32_t first = 0;
+    uint32_t last = 0;
+    uint32_t n = 0;
+    for (uint32_t v = 1, t = 18; v < end; v++) {
+        if (v == gap) {
+            continue;
+        }
+        if (incl & (1u << v)) {
+            first = first ? first : t;
+            last = t;
+            n++;
+        }
+        t++;
+    }
+    if ((incl & (1u | (1u << gap))) || (n && (n != ((last - first) + 1)))) {
+        sim_error(ETH_ERR_BCAST_GRID);
+    }
+    return n ? (first | (last << 6)) : 0;
+}
+
+// Multicast `size` bytes at local `src` to L1 `dst` on this chip's tensix cores outside the excluded rows and
+// columns of `excl`: one multicast (none if every row or column is excluded) over the included rows and
+// the included columns. The multicast skips row 6, column 5 and the harvested rows via router_cfg.
+static void bcast_multicast(uint32_t dst, uint32_t excl, uint32_t src, uint32_t size) {
+    uint32_t x = bcast_span(~BCAST_EXCL_COLS(excl), 5, 10);
+    uint32_t y = bcast_span(~BCAST_EXCL_ROWS(excl), 6, 12);
+    uint32_t x0 = x & 63;
+    uint32_t x1 = x >> 6;
+    uint32_t y0 = y & 63;
+    uint32_t y1 = y >> 6;
+    if (excl & BCAST_EXCL_TRANSLATED) {
+        uint32_t rows = y ? ((2u << y1) - (1u << y0)) : 0; // translated rows y0-y1
+        uint32_t end = 1u << 28; // translated rows past the active ones lead to harvested rows
+        for (uint32_t h = PHYS_RD32(NOC0_REGS_BASE + NOC_ROUTER_CFG_3) & TENSIX_ROW_MASK; h; h &= (h - 1)) {
+            end >>= 1;
+        }
+        if (rows >= end) {
+            sim_error(ETH_ERR_BCAST_GRID);
+        }
+    } else {
+        // Tensix column t of a span is NOC0 column t - 17, or t - 16 past column 5; rows likewise past row 6.
+        x0 -= (x0 > 21) ? 16 : 17;
+        x1 -= (x1 > 21) ? 16 : 17;
+        y0 -= (y0 > 22) ? 16 : 17;
+        y1 -= (y1 > 22) ? 16 : 17;
+    }
+    if (x && y) {
+        noc_multicast(dst, x0 | (y0 << 6), x1 | (y1 << 6), src, size);
+    }
+}
+
+// Bit of chip coordinate `coord` (x | y << 6) in the broadcast chip mask, 0 if the mask cannot name it.
+static uint32_t bcast_chip_bit(uint32_t coord) {
+    uint32_t id = (8 * (coord & 0x3F)) + ((coord >> 6) & 0x3F);
+    return (id < 32) ? (1u << id) : 0;
+}
+
+// Stream the host-DRAM broadcast payload (past its 32-byte header) in chunks, multicasting each to this chip's
+// tensix grid minus the exclusions `excl`. `tag` is the host-window offset of the block; `sys_lo` the L1 dest.
+static void bcast_to_grid(uint32_t sys_lo, uint32_t tag, uint32_t payload, uint32_t excl) {
     for (uint32_t done = 0; done < payload; done += BCAST_CHUNK) {
         uint32_t chunk = payload - done < BCAST_CHUNK ? payload - done : BCAST_CHUNK;
         uint64_t src = PCIE_HOST_WINDOW_BASE + tag + BROADCAST_HEADER_SIZE + done;
         noc_read((uint32_t)src, (PCIE_COORD << 4) | (uint32_t)((src >> 32) & 0xF), BCAST_READ_ADDR, chunk);
         uint32_t stage = realign16(BCAST_READ_ADDR, sys_lo, chunk);
-        noc_multicast(sys_lo + done, TENSIX_GRID_START, TENSIX_GRID_END, stage, chunk);
+        bcast_multicast(sys_lo + done, excl, stage, chunk);
     }
 }
 
 // Stream the same payload and forward each chunk to this core's link peer (OP_BROADCAST) for its own local
-// multicast, waiting for the peer's ack per chunk. Used by the core that link-peers the target remote chip.
-static void bcast_to_peer(uint32_t sys_lo, uint32_t tag, uint32_t payload, uint32_t *send_seq) {
+// multicast minus `excl`, waiting for the peer's ack per chunk. Used by the core that link-peers the target remote chip.
+static void bcast_to_peer(uint32_t sys_lo, uint32_t tag, uint32_t payload, uint32_t excl, uint32_t *send_seq) {
     for (uint32_t done = 0; done < payload; done += BCAST_CHUNK) {
         uint32_t chunk = payload - done < BCAST_CHUNK ? payload - done : BCAST_CHUNK;
         uint64_t src = PCIE_HOST_WINDOW_BASE + tag + BROADCAST_HEADER_SIZE + done;
@@ -379,6 +465,7 @@ static void bcast_to_peer(uint32_t sys_lo, uint32_t tag, uint32_t payload, uint3
         PHYS_WR32(OUTBOX_ADDR + PKT_SEQ, seq);
         PHYS_WR32(OUTBOX_ADDR + PKT_OP, OP_BROADCAST);
         PHYS_WR32(OUTBOX_ADDR + PKT_ADDR_LO, sys_lo + done);
+        PHYS_WR32(OUTBOX_ADDR + PKT_ADDR_MID, excl);
         PHYS_WR32(OUTBOX_ADDR + PKT_SIZE, chunk);
         eth_send(REQ_INBOX_ADDR, OUTBOX_ADDR, PKT_BYTES);
         while (PHYS_RD32(RESP_INBOX_ADDR + PKT_SEQ) != seq) {
@@ -495,7 +582,7 @@ static __attribute__((noinline)) void service_relay(uint32_t i, uint32_t *send_s
     if (op == OP_BROADCAST) {
         // A sibling forwarded a broadcast whose target remote we link-peer: forward it to our peer
         // (RLY_DATA holds the host block tag, RLY_SYS_LO the per-tensix L1 dest, RLY_SIZE the payload).
-        bcast_to_peer(sys_lo, PHYS_RD32(slot + RLY_DATA), size, send_seq);
+        bcast_to_peer(sys_lo, PHYS_RD32(slot + RLY_DATA), size, PHYS_RD32(slot + RLY_SYS_HI), send_seq);
     } else if (op == OP_DRAM_WRITE) {
         // A sibling forwarded a DRAM-block write whose target we link-peer (RLY_DATA holds the host tag).
         dram_write_to_peer(sys_lo, PHYS_RD32(slot + RLY_SYS_HI), PHYS_RD32(slot + RLY_DATA), size, send_seq);
@@ -548,8 +635,8 @@ static __attribute__((noinline)) void service_inbox(void) {
         eth_send(BLOCK_BUF_ADDR, BLOCK_BUF_ADDR, round16(off + size));
         reply_op = OP_BLOCK_RESP;
     } else if (op == OP_BROADCAST) {
-        // The block preceded this header at BCAST_READ.
-        noc_multicast(addr_lo, TENSIX_GRID_START, TENSIX_GRID_END, realign16(BCAST_READ_ADDR, addr_lo, size), size);
+        // The block preceded this header at BCAST_READ; PKT_ADDR_MID holds the row/column exclusions.
+        bcast_multicast(addr_lo, addr_mid, realign16(BCAST_READ_ADDR, addr_lo, size), size);
     }
     PHYS_WR32(LAST_RECV_SEQ_ADDR, seq);
     PHYS_WR32(OUTBOX_ADDR + PKT_SEQ, seq);
@@ -669,20 +756,53 @@ static __attribute__((noinline)) void service_request_queue(uint32_t *send_seq) 
             PHYS_WR32(resp_addr + 12, CMD_DATA_BLOCK | CMD_DATA_BLOCK_DRAM | CMD_RD_DATA);
             PHYS_WR32(RESP_WRPTR, (resp_wrptr + 1) & CMD_BUF_PTR_MASK);
         } else if (flags == (CMD_WR_REQ | CMD_DATA_BLOCK | CMD_DATA_BLOCK_DRAM | CMD_BROADCAST)) {
-            // Eth broadcast: the host-DRAM block is a 32-byte grid header (ignored -- we hit every tensix)
-            // followed by the payload. Multicast it to this chip's grid, then forward it to each
-            // tunneled-remote peer chip (BCAST_ROUTE_TABLE) so it multicasts to its own grid -- directly
-            // if this core link-peers that chip, else via the sibling egress core that does.
+            // Eth broadcast: the host-DRAM block is a 32-byte header (see BROADCAST_HEADER_SIZE) followed by the
+            // payload. Multicast it to this chip's grid if the chip mask names this chip, and forward it to each
+            // tunneled-remote peer chip in BCAST_ROUTE_TABLE that the mask names, so it multicasts to its own grid --
+            // directly if this core link-peers that chip, else via the sibling egress core that does. Every
+            // multicast skips the header's excluded rows and columns. Header forms we don't model are refused
+            // before anything is written, except translated rows past the active ones, which only the multicasting
+            // chip refuses.
+            if (data < BROADCAST_HEADER_SIZE) {
+                sim_error(ETH_ERR_BCAST_SHORT);
+            }
             uint32_t payload = data - BROADCAST_HEADER_SIZE;
             uint32_t tag = PHYS_RD32(cmd_addr + ROUTING_CMD_SRC_ADDR_TAG);
-            bcast_to_grid(sys_lo, tag, payload);
+            uint64_t hdr_src = PCIE_HOST_WINDOW_BASE + tag;
+            uint32_t hdr = BLOCK_BUF_ADDR + (tag & 63u);
+            noc_read((uint32_t)hdr_src, (PCIE_COORD << 4) | (uint32_t)((hdr_src >> 32) & 0xF), hdr, BROADCAST_HEADER_SIZE);
+            if ((PHYS_RD32(hdr) != ~1u) || (PHYS_RD32(hdr + 4) != ~0u) || (PHYS_RD32(hdr + 8) != ~0u)) {
+                sim_error(ETH_ERR_BCAST_RACK_SHELF);
+            }
+            uint32_t chips = ~PHYS_RD32(hdr + BCAST_HDR_CHIPS);
+            uint32_t excl = PHYS_RD32(hdr + BCAST_HDR_EXCL);
+            bcast_span(~BCAST_EXCL_COLS(excl), 5, 10);
+            bcast_span(~BCAST_EXCL_ROWS(excl), 6, 12);
+            if (route_my_peer() == 0xFFFFFFFF) {
+                sim_error(ETH_ERR_BCAST_NO_COORD);
+            }
+            uint32_t node_info = PHYS_RD32(NODE_INFO_LOCAL_ADDR);
+            uint32_t self = bcast_chip_bit(((node_info >> 16) & 0x3F) | (((node_info >> 24) & 0x3F) << 6));
             uint32_t bn = PHYS_RD32(BCAST_ROUTE_TABLE_ADDR);
+            uint32_t known = self;
+            for (uint32_t i = 0; i < bn; i++) {
+                known |= bcast_chip_bit(PHYS_RD32(BCAST_ROUTE_TABLE_ADDR + 4 + (4 * i)));
+            }
+            if (!chips || (chips & ~known)) {
+                sim_error(ETH_ERR_BCAST_CHIP);
+            }
+            if (chips & self) {
+                bcast_to_grid(sys_lo, tag, payload, excl);
+            }
             for (uint32_t i = 0; i < bn; i++) {
                 uint32_t remote = PHYS_RD32(BCAST_ROUTE_TABLE_ADDR + 4 + 4 * i);
+                if (!(chips & bcast_chip_bit(remote))) {
+                    continue;
+                }
                 if (route_my_peer() == remote) {
-                    bcast_to_peer(sys_lo, tag, payload, send_seq);
+                    bcast_to_peer(sys_lo, tag, payload, excl, send_seq);
                 } else {
-                    relay_wait(route_egress(remote), OP_BROADCAST, sys_lo, 0, payload, tag, 0);
+                    relay_wait(route_egress(remote), OP_BROADCAST, sys_lo, excl, payload, tag, 0);
                 }
             }
             uint32_t wr_req = PHYS_RD32(REQ_QUEUE_BASE + 0);

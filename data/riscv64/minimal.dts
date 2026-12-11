@@ -29,7 +29,14 @@
             reg = <0>;
             status = "okay";
             compatible = "riscv";
-            riscv,isa = "rv64imafdc";
+            riscv,isa-base = "rv64i";
+            riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "zicbom", "zicbop", "zicboz", "zicntr", "zicond",
+                "zicsr", "zifencei", "zihintntl", "zihintpause", "zihpm", "zimop", "zawrs", "zfa", "zfbfmin", "zfh",
+                "zfhmin", "zcb", "zcmop", "zba", "zbb", "zbs", "zkr", "smmpm", "smnpm", "sscofpmf", "ssnpm", "ssqosid",
+                "sstc", "svinval", "svpbmt", "svnapot", "svvptc";
+            riscv,cbom-block-size = <64>;
+            riscv,cbop-block-size = <64>;
+            riscv,cboz-block-size = <64>;
             mmu-type = "riscv,sv39";
 
             cpu0_intc: interrupt-controller {
@@ -38,6 +45,13 @@
                 compatible = "riscv,cpu-intc";
             };
         };
+    };
+
+    // OpenSBI's PMU: Linux's cycles and instructions events on event counters 3-10, which can interrupt on overflow
+    pmu {
+        compatible = "riscv,pmu";
+        riscv,event-to-mhpmevent = <0x1 0x0 0x30000000>, <0x2 0x0 0x34000001>;
+        riscv,event-to-mhpmcounters = <0x1 0x1 0x7f8>, <0x2 0x2 0x7f8>;
     };
 
     memory@80000000 {

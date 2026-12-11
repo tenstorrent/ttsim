@@ -12,5 +12,7 @@ static inline void rv64_fpu_mark_dirty(Rv64SysHartState *h) {
 
 void rv64_fpu_load(Rv64SysHartState *h, uint32_t inst, uint32_t size);
 void rv64_fpu_store(Rv64SysHartState *h, uint32_t inst, uint32_t size);
+void rv64_fpu_load_h(Rv64SysHartState *h, uint32_t inst);
+void rv64_fpu_store_h(Rv64SysHartState *h, uint32_t inst);
 void rv64_fpu_op(Rv64SysHartState *h, uint32_t inst);
 void rv64_fpu_fma(Rv64SysHartState *h, uint32_t inst, bool neg_product, bool neg_addend);

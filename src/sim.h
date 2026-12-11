@@ -470,6 +470,7 @@ struct EthTile {
     uint32_t eth_txq_dest_addr[ETH_NUM_TX_RX_QUEUES];
     uint32_t eth_txq_remote_reg_data[ETH_NUM_TX_RX_QUEUES];
 #if TT_ARCH_VERSION == 1
+    uint32_t eth_txq_local_seq_update_timeout[ETH_NUM_TX_RX_QUEUES];
     uint32_t eth_mac_rx_addr_routing;
 #endif
     uint32_t eth_rxq_control[ETH_NUM_TX_RX_QUEUES];
@@ -666,6 +667,7 @@ void p_tile_init();
 void a_tile_init();
 uint32_t remap_virtual_coordinate(const BaseTile *p_tile, uint32_t noc_instance, uint32_t coord);
 // XXX probably turn these into template functions so we can do 8-bit/16-bit MMIOs as well
+std::pair<bool, uint32_t> tile_mmio_rd16(char tile_type, uint32_t tile_id, uint32_t riscv_id, uint64_t addr);
 std::pair<bool, uint32_t> tile_mmio_rd32(char tile_type, uint32_t tile_id, uint32_t riscv_id, uint64_t addr);
 std::pair<bool, uint64_t> tile_mmio_rd64(char tile_type, uint32_t tile_id, uint32_t riscv_id, uint64_t addr);
 [[nodiscard]] bool tile_mmio_wr32(char tile_type, uint32_t tile_id, uint32_t riscv_id, uint64_t addr, uint32_t data);
