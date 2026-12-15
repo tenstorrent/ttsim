@@ -142,7 +142,7 @@ static void mop_ingest(TensixState *p_tensix, uint32_t pipe, uint32_t inst) {
         TTSIM_VERIFY(!zlo, UnimplementedFunctionality, "zlo=%d (mop_type=%d)", zlo, mop_type);
         TTSIM_VERIFY(!loop_count, UnimplementedFunctionality, "loop_count=%d (mop_type=%d)", loop_count, mop_type);
 #if TT_ARCH_VERSION == 0
-        TTSIM_VERIFY((cfg0 >= 1) && (cfg0 <= 32), UnimplementedFunctionality, "outer_loop_len=%d", cfg0);
+        TTSIM_VERIFY((cfg0 >= 1) && (cfg0 <= 127), UnimplementedFunctionality, "outer_loop_len=%d", cfg0);
         TTSIM_VERIFY((cfg[1] >= 1) && (cfg[1] <= 127), UnsupportedFunctionality, "inner_loop_len=%d", cfg[1]);
 #else
         TTSIM_VERIFY((cfg0 | cfg[1]) <= 0x3FF, NonContractualBehavior, "outer_loop_len=0x%x inner_loop_len=0x%x", cfg0, cfg[1]);
@@ -311,6 +311,15 @@ bool tensix_mop_expander_idle(const TensixState *p_tensix, uint32_t pipe) {
     return !p_tensix->mop[pipe].busy;
 }
 
+// A TRISC's soft reset also resets its thread's MOP Expander (not its replay buffer). ttsim refuses dropping an expansion
+void tensix_mop_reset(TensixState *p_tensix, uint32_t pipe) {
+    TTSIM_VERIFY(tensix_mop_expander_idle(p_tensix, pipe), UnsupportedFunctionality,
+        "tile %u engine %u: TRISC%u soft reset while its MOP Expander is expanding", p_tensix->tile_id,
+        p_tensix->tensix_id, pipe);
+    memset(p_tensix->mop_cfg[pipe], 0, sizeof(p_tensix->mop_cfg[pipe]));
+    p_tensix->mop_zmask_hi16[pipe] = 0;
+}
+
 bool tensix_can_push_inst(const TensixState *p_tensix, uint32_t pipe, bool bypass_mop_expander) {
     if (tensix_expanding(p_tensix, pipe)) {
         return false; // a thread's pushes stall while its expanders are busy
@@ -337,6 +346,10 @@ bool tensix_can_push_inst(const TensixState *p_tensix, uint32_t pipe, bool bypas
 
 void tensix_push_inst(TensixState *p_tensix, uint32_t pipe, uint32_t inst, bool bypass_mop_expander) {
     if (bypass_mop_expander) {
+        // RISCV B's pushes join the thread after its MOP Expander, RISCV T's before it, so while RISCV T can push, RISCV
+        // B's can overtake RISCV T's queued instructions or meet one at the mux and drop it
+        TTSIM_VERIFY((g_t_tiles[p_tensix->tile_id].soft_reset_0 >> (12 + pipe)) & 1, UnsupportedFunctionality,
+            "RISCV B pushes inst=0x%x to thread %u while RISCV T%u is out of soft reset", inst, pipe, pipe);
         replay_expander(p_tensix, pipe, inst);
         tensix_frontend_step(p_tensix, pipe);
         return;
@@ -1047,7 +1060,8 @@ static inline int32_t sign_mag32_total_order(uint32_t x) {
 }
 
 #if TT_ARCH_VERSION >= 1
-uint32_t tensix_dst_rd32(TensixState *p_tensix, uint32_t pipe, uint32_t offset) {
+// A TRISC load of size bytes at byte offset in the Dst window
+uint32_t tensix_dst_window_load(TensixState *p_tensix, uint32_t pipe, uint32_t offset, uint32_t size) {
 #if TT_ARCH_VERSION == 1
     uint32_t state_id = get_state_id(p_tensix, pipe);
     const TensixConfigState *p_config = &p_tensix->config[state_id];
@@ -1056,28 +1070,19 @@ uint32_t tensix_dst_rd32(TensixState *p_tensix, uint32_t pipe, uint32_t offset) 
     bool unsigned_int = p_config->RISC_DEST_ACCESS_CTRL_SEC1_unsigned_int;
     TTSIM_VERIFY(!fmt || (fmt == 2) || (fmt == 3), UnsupportedFunctionality, "fmt=%d", fmt);
     TTSIM_VERIFY(!unsigned_int, UnsupportedFunctionality, "unsigned_int=%d", unsigned_int);
+    // A load wider or narrower than one datum reads other datums or a part of one
+    TTSIM_VERIFY(size == (fmt ? 2 : 4), NonContractualBehavior, "fmt=%d size=%d", fmt, size);
 
-    TTSIM_ASSERT(!(offset & 3), "misaligned offset=0x%x", offset);
-    uint32_t addr = offset >> 2;
-    uint32_t row, col, value;
+    TTSIM_ASSERT(!(offset & (size - 1)), "misaligned offset=0x%x", offset);
+    uint32_t row = (offset / size) / 16;
+    uint32_t col = (offset / size) % 16;
     if (fmt == 0) { // FP32
-        row = addr / 16;
-        col = addr % 16;
         TTSIM_ASSERT(row < DST_ROWS / 2, "row=%d", row); // aperture is sized to exact size of Dst
-        value = dst_decode_fp32(read_dst32b(p_tensix, row, col));
-    } else {
-        row = addr / 8;
-        col = addr % 8;
-        TTSIM_ASSERT(row < DST_ROWS, "row=%d", row); // aperture is sized to exact size of Dst
-        if (fmt == 2) { // FP16
-            value = dst_decode_fp16(read_dst16b(p_tensix, row, 2*col));
-            value |= dst_decode_fp16(read_dst16b(p_tensix, row, 2*col + 1)) << 16;
-        } else { // BF16
-            value = dst_decode_bf16(read_dst16b(p_tensix, row, 2*col));
-            value |= dst_decode_bf16(read_dst16b(p_tensix, row, 2*col + 1)) << 16;
-        }
+        return dst_decode_fp32(read_dst32b(p_tensix, row, col));
     }
-    return value;
+    TTSIM_ASSERT(row < DST_ROWS, "row=%d", row); // aperture is sized to exact size of Dst
+    uint16_t value = read_dst16b(p_tensix, row, col);
+    return (fmt == 2) ? dst_decode_fp16(value) : dst_decode_bf16(value);
 #else
     TTSIM_ERROR_NOFMT(UnsupportedFunctionality);
 #endif
@@ -3510,7 +3515,7 @@ TENSIX_EXECUTE_UNPACR() {
             "bfp_exp_stream: misaligned src_addr_bits=0x%x count=%d", src_addr_bits, count);
     }
     // BFP2 unpacks in pairs of datums: an odd count also writes the position after the last datum
-    TTSIM_VERIFY(!((in_element_size_bits == 2) && (count & 1)), UnsupportedFunctionality,
+    TTSIM_VERIFY(!((in_element_size_bits == 2) && (count & 1)), NonContractualBehavior,
         "bfp2 with an odd count=%d", count);
     if (unpack_to_dst) {
         // Note: HW erratum: SetOvrdWithAddr applies at each Dst write, so a SETC16 that sets it while this unpack is still
@@ -3519,7 +3524,7 @@ TENSIX_EXECUTE_UNPACR() {
         // same cycle as a Matrix Unit result write, in either half, merges with it (ORed row and data); not modeled
         TTSIM_VERIFY(!p_tensix->thread[pipe].SRCA_SET_SetOvrdWithAddr, UnsupportedFunctionality, "unpack_to_dst: SRCA_SET_SetOvrdWithAddr=1");
     } else {
-        TTSIM_VERIFY(p_tensix->thread[pipe].SRCA_SET_SetOvrdWithAddr, UnsupportedFunctionality, "!unpack_to_dst: SRCA_SET_SetOvrdWithAddr=0");
+        TTSIM_VERIFY(p_tensix->thread[pipe].SRCA_SET_SetOvrdWithAddr, NonContractualBehavior, "!unpack_to_dst: SRCA_SET_SetOvrdWithAddr=0");
         unpack_src_written(p_tensix, pipe, unpack_block_selection, src_bank);
     }
 
@@ -3567,7 +3572,7 @@ TENSIX_EXECUTE_UNPACR() {
         uint32_t burst_rows = throttle_bytes / (2 * in_element_size_bits); // throughput / row_bytes
         burst_rows = std::max(burst_rows, 1u);
         burst_rows = std::min(burst_rows, 8u);
-        TTSIM_VERIFY(!(start_row & (burst_rows - 1)), UnsupportedFunctionality,
+        TTSIM_VERIFY(!(start_row & (burst_rows - 1)), NonContractualBehavior,
             "src_%c start_row=%d burst_rows=%d may span 16-row set boundary and drop writes", 'a' + unpack_block_selection,
             start_row, burst_rows);
         // Datums that don't start at a 16-byte L1 word reach Src in groups that straddle rows, and a group that
@@ -3602,10 +3607,11 @@ TENSIX_EXECUTE_UNPACR() {
     }
 #if TT_ARCH_VERSION == 1
     // At x4 or x8 (8-bit input's default), 8-bit datums that don't start at a 16-byte L1 word and run past the 128
-    // bytes from that word's start can take values left by the unpacker's previous unpack; nothing else is affected
+    // bytes from that word's start can take values left by the unpacker's previous unpack, and can shift where a later
+    // unpack on the other unpacker writes its datums
     if (!unpack_to_dst && (in_element_size_bits == 8) && (src_addr_bits & 127)) {
         uint32_t group_throttle = p_config->THCON_SEC0_REG1_ovrd_default_throttle_mode ? throttle_mode : 3;
-        TTSIM_VERIFY(!((group_throttle >= 2) && ((src_addr_bits & 127) / 8 + count > 128)), UnpredictableValue,
+        TTSIM_VERIFY(!((group_throttle >= 2) && ((src_addr_bits & 127) / 8 + count > 128)), UndefinedBehavior,
             "datums from a misaligned src_addr_bits=0x%x count=%d at throttle_mode=%d may take the previous unpack's values",
             src_addr_bits, count, group_throttle);
     }
@@ -3772,6 +3778,10 @@ TENSIX_EXECUTE_UNPACR() {
         uint32_t *src_row = nullptr;
         if (unpack_to_dst) {
             TTSIM_VERIFY(row < DST_ROWS, UnsupportedFunctionality, "dst row=%d", row);
+            // writing only some columns of an undefined row marks it valid, the rest keeping their old contents
+            bool row_valid = p_tensix->dst_row_valid[dst_row_ref(p_tensix, row, out_element_size_bits == 32).valid];
+            TTSIM_VERIFY((n == ROW_SIZE) || row_valid, NonContractualBehavior,
+                "unpack_to_dst: %d columns of undefined dst row=%d", n, row);
             for (uint32_t c = 0; c < n; c++) {
                 if (out_element_size_bits == 32) {
                     write_dst32b(p_tensix, row, c, value[c]);

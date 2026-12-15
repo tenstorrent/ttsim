@@ -634,7 +634,6 @@ void ttsim_heartbeat();
 
 void rv32_init(Rv32HartState *p_hart, char tile_type, uint32_t tile_id, uint32_t riscv_id);
 void rv32_icache_invalidate(Rv32HartState *p_hart);
-void rv32_reset_caches(Rv32HartState *p_hart);
 void rv32_step(Rv32HartState *p_hart);
 
 void rv64_init(Rv64HartState *p_hart, char tile_type, uint32_t tile_id, uint32_t riscv_id);
@@ -645,13 +644,14 @@ void tensix_init(TensixState *p_tensix, uint32_t tile_id, uint32_t tensix_id);
 bool tensix_can_push_inst(const TensixState *p_tensix, uint32_t pipe, bool bypass_mop_expander);
 bool tensix_thread_idle(const TensixState *p_tensix, uint32_t pipe);
 bool tensix_mop_expander_idle(const TensixState *p_tensix, uint32_t pipe);
+void tensix_mop_reset(TensixState *p_tensix, uint32_t pipe);
 void tensix_frontend_step(TensixState *p_tensix, uint32_t pipe);
 void tensix_push_inst(TensixState *p_tensix, uint32_t pipe, uint32_t inst, bool bypass_mop_expander);
 uint32_t tensix_cfg_rd32(TensixState *p_tensix, uint32_t bank, uint32_t offset);
 void tensix_cfg_wr32(TensixState *p_tensix, uint32_t bank, uint32_t offset, uint32_t data);
 void risc_prefetch_ctrl_wr(uint32_t tile_id, uint32_t tensix_id, uint32_t data);
 uint32_t tensix_debug_array_rd32(const TensixState *p_tensix, uint32_t cmd);
-uint32_t tensix_dst_rd32(TensixState *p_tensix, uint32_t pipe, uint32_t offset);
+uint32_t tensix_dst_window_load(TensixState *p_tensix, uint32_t pipe, uint32_t offset, uint32_t size);
 uint32_t tensix_tile_counter_rd32(TensixState *p_tensix, uint32_t counter, uint32_t index);
 void tensix_tile_counter_wr32(TensixState *p_tensix, uint32_t counter, uint32_t index, uint32_t data);
 void tile_counter_write_local(TensixState *p_tensix, uint32_t counter, uint32_t index, uint32_t data);

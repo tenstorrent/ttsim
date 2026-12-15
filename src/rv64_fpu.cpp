@@ -14,6 +14,9 @@ static inline void fp_mark_dirty(Rv64SysHartState *h) {
     h->mstatus |= MSTATUS_FS | MSTATUS_SD;
 }
 
+// The scalar instructions' helpers that V's element functions share stay inlined into the scalar instructions
+#define FP_INLINE inline __attribute__((always_inline))
+
 static inline uint32_t hostfp_result_s(float f) {
     uint32_t b = std::bit_cast<uint32_t>(f);
     return ((b & 0x7FFFFFFF) > 0x7F800000) ? 0x7FC00000 : b;
@@ -448,7 +451,7 @@ static uint64_t hostfp_add_d(uint64_t a, uint64_t b, uint32_t rm, uint32_t *fl, 
     return hostfp_result_d(r);
 }
 
-static uint32_t hostfp_mul_s(uint32_t a, uint32_t b, uint32_t rm, uint32_t *fl) {
+static FP_INLINE uint32_t hostfp_mul_s(uint32_t a, uint32_t b, uint32_t rm, uint32_t *fl) {
     float fa = std::bit_cast<float>(a), fb = std::bit_cast<float>(b);
     fp_begin(rm);
     float r = fp_pin(fp_pin(fa) * fp_pin(fb));
@@ -457,7 +460,7 @@ static uint32_t hostfp_mul_s(uint32_t a, uint32_t b, uint32_t rm, uint32_t *fl) 
     return hostfp_result_s(r);
 }
 
-static uint64_t hostfp_mul_d(uint64_t a, uint64_t b, uint32_t rm, uint32_t *fl) {
+static FP_INLINE uint64_t hostfp_mul_d(uint64_t a, uint64_t b, uint32_t rm, uint32_t *fl) {
     double fa = std::bit_cast<double>(a), fb = std::bit_cast<double>(b);
     fp_begin(rm);
     double r = fp_pin(fp_pin(fa) * fp_pin(fb));
@@ -466,7 +469,7 @@ static uint64_t hostfp_mul_d(uint64_t a, uint64_t b, uint32_t rm, uint32_t *fl) 
     return hostfp_result_d(r);
 }
 
-static uint32_t hostfp_div_s(uint32_t a, uint32_t b, uint32_t rm, uint32_t *fl) {
+static FP_INLINE uint32_t hostfp_div_s(uint32_t a, uint32_t b, uint32_t rm, uint32_t *fl) {
     float fa = std::bit_cast<float>(a), fb = std::bit_cast<float>(b);
     fp_begin(rm);
     float r = fp_pin(fp_pin(fa) / fp_pin(fb));
@@ -475,7 +478,7 @@ static uint32_t hostfp_div_s(uint32_t a, uint32_t b, uint32_t rm, uint32_t *fl) 
     return hostfp_result_s(r);
 }
 
-static uint64_t hostfp_div_d(uint64_t a, uint64_t b, uint32_t rm, uint32_t *fl) {
+static FP_INLINE uint64_t hostfp_div_d(uint64_t a, uint64_t b, uint32_t rm, uint32_t *fl) {
     double fa = std::bit_cast<double>(a), fb = std::bit_cast<double>(b);
     fp_begin(rm);
     double r = fp_pin(fp_pin(fa) / fp_pin(fb));
@@ -500,7 +503,7 @@ static uint64_t hostfp_sqrt_d(uint64_t a, uint32_t rm, uint32_t *fl) {
     return hostfp_result_d(r);
 }
 
-static uint32_t hostfp_fma_s(uint32_t a, uint32_t b, uint32_t c, uint32_t rm, uint32_t *fl) {
+static FP_INLINE uint32_t hostfp_fma_s(uint32_t a, uint32_t b, uint32_t c, uint32_t rm, uint32_t *fl) {
     float fa = std::bit_cast<float>(a), fb = std::bit_cast<float>(b), fc = std::bit_cast<float>(c);
     fp_begin(rm);
     float r = fp_pin(fp_fma_s(fp_pin(fa), fp_pin(fb), fp_pin(fc)));
@@ -511,7 +514,7 @@ static uint32_t hostfp_fma_s(uint32_t a, uint32_t b, uint32_t c, uint32_t rm, ui
     return hostfp_result_s(r);
 }
 
-static uint64_t hostfp_fma_d(uint64_t a, uint64_t b, uint64_t c, uint32_t rm, uint32_t *fl) {
+static FP_INLINE uint64_t hostfp_fma_d(uint64_t a, uint64_t b, uint64_t c, uint32_t rm, uint32_t *fl) {
     double fa = std::bit_cast<double>(a), fb = std::bit_cast<double>(b), fc = std::bit_cast<double>(c);
     fp_begin(rm);
     double r = fp_pin(fp_fma_d(fp_pin(fa), fp_pin(fb), fp_pin(fc)));
@@ -522,7 +525,7 @@ static uint64_t hostfp_fma_d(uint64_t a, uint64_t b, uint64_t c, uint32_t rm, ui
     return hostfp_result_d(r);
 }
 
-static uint32_t hostfp_cvt_s_d(uint64_t d, uint32_t rm, uint32_t *fl) { // FCVT.S.D : double -> single
+static FP_INLINE uint32_t hostfp_cvt_s_d(uint64_t d, uint32_t rm, uint32_t *fl) { // FCVT.S.D : double -> single
     double x = std::bit_cast<double>(d);
     fp_begin(rm);
     float r = fp_pin(float(fp_pin(x)));
@@ -539,10 +542,11 @@ static uint64_t hostfp_cvt_d_s(uint32_t f, uint32_t rm, uint32_t *fl) { // FCVT.
     return hostfp_result_d(r);
 }
 
-// FCVT.{W,WU,L,LU}.{S,D}: a result in range raises NX when inexact, and one out of range (or a NaN) is clipped and
-// raises NV alone. Below 2^52 the value splits exactly into its truncation and a fraction that picks the rounding; from
-// 2^52 up it is an integer already. Each host operation is exact or truncates, so none depends on the rounding mode.
-template<class F> static uint64_t hostfp_to_int(F x, uint32_t rm, uint32_t *fl, int bits, bool is_signed) {
+// FCVT.{W,WU,L,LU}.{S,D} (and V's conversions to 16 bits): a result in range raises NX when inexact, and one out of
+// range (or a NaN) is clipped and raises NV alone. Below 2^52 the value splits exactly into its truncation and a
+// fraction that picks the rounding; from 2^52 up it is an integer already. Each host operation is exact or truncates,
+// so none depends on the rounding mode.
+template<class F> static FP_INLINE uint64_t hostfp_to_int(F x, uint32_t rm, uint32_t *fl, int bits, bool is_signed) {
     double r = x;
     double frac = 0;
     if ((r > -0x1p52) && (r < 0x1p52)) {
@@ -555,10 +559,10 @@ template<class F> static uint64_t hostfp_to_int(F x, uint32_t rm, uint32_t *fl, 
             r += (frac < 0) ? -1.0 : 1.0;
         }
     }
-    double limit = is_signed ? ((bits == 32) ? 0x1p31 : 0x1p63) : ((bits == 32) ? 0x1p32 : 0x1p64);
+    double limit = double(1ull << (bits - 1)) * (is_signed ? 1 : 2);
     if (!((r < limit) && (is_signed ? (r >= -limit) : (r > -1.0)))) { // a NaN fails both
         *fl |= FFLAG_NV;
-        uint64_t sat = is_signed ? ((bits == 32) ? 0x7FFFFFFFull : 0x7FFFFFFFFFFFFFFFull) : ~0ull;
+        uint64_t sat = is_signed ? (~0ull >> (65 - bits)) : ~0ull;
         return (r < 0) ? ~sat : sat; // W and WU results are sign-extended
     }
     *fl |= (frac != 0) ? FFLAG_NX : 0;
@@ -580,7 +584,7 @@ template<class F, int P> static F from_int_rmm(uint64_t xr, uint32_t r2, uint32_
     return (sx < 0) ? -r : r;
 }
 
-static uint32_t hostfp_from_int_s(uint64_t xr, uint32_t r2, uint32_t rm, uint32_t *fl) {
+static FP_INLINE uint32_t hostfp_from_int_s(uint64_t xr, uint32_t r2, uint32_t rm, uint32_t *fl) {
     if (rm == 4) {
         return std::bit_cast<uint32_t>(from_int_rmm<float, 24>(xr, r2, fl));
     }
@@ -591,7 +595,7 @@ static uint32_t hostfp_from_int_s(uint64_t xr, uint32_t r2, uint32_t rm, uint32_
     return std::bit_cast<uint32_t>(r);
 }
 
-static uint64_t hostfp_from_int_d(uint64_t xr, uint32_t r2, uint32_t rm, uint32_t *fl) {
+static FP_INLINE uint64_t hostfp_from_int_d(uint64_t xr, uint32_t r2, uint32_t rm, uint32_t *fl) {
     if (rm == 4) {
         return std::bit_cast<uint64_t>(from_int_rmm<double, 53>(xr, r2, fl));
     }
@@ -606,7 +610,7 @@ template<class F> using FloatBits = std::conditional_t<sizeof(F) == 4, uint32_t,
 template<class F> using FloatFormat = std::conditional_t<sizeof(F) == 4, SF32, SF64>;
 
 // FMIN/FMAX: a NaN operand gives the other (two NaNs give the canonical NaN), and -0 is below +0
-template<class F> static FloatBits<F> fmin_max(FloatBits<F> a, FloatBits<F> b, bool is_max, uint32_t *fl) {
+template<class F> static FP_INLINE FloatBits<F> fmin_max(FloatBits<F> a, FloatBits<F> b, bool is_max, uint32_t *fl) {
     using SF = FloatFormat<F>;
     *fl |= (SF::is_snan(a) || SF::is_snan(b)) ? FFLAG_NV : 0;
     if (SF::is_nan(a)) {
@@ -624,7 +628,7 @@ template<class F> static FloatBits<F> fmin_max(FloatBits<F> a, FloatBits<F> b, b
 
 // FLE (funct3 0), FLT (1), FEQ (2): false with a NaN operand, which is invalid for FLE and FLT, and for FEQ if
 // signaling
-template<class F> static uint32_t fcmp(FloatBits<F> a, FloatBits<F> b, uint32_t funct3, uint32_t *fl) {
+template<class F> static FP_INLINE uint32_t fcmp(FloatBits<F> a, FloatBits<F> b, uint32_t funct3, uint32_t *fl) {
     using SF = FloatFormat<F>;
     bool invalid = (funct3 == 2) ? (SF::is_snan(a) || SF::is_snan(b)) : (SF::is_nan(a) || SF::is_nan(b));
     *fl |= invalid ? FFLAG_NV : 0;
@@ -633,7 +637,7 @@ template<class F> static uint32_t fcmp(FloatBits<F> a, FloatBits<F> b, uint32_t 
 }
 
 // FCLASS: one bit, from 0 (-Inf) through 7 (+Inf) to 8 (signaling NaN) and 9 (quiet NaN)
-template<class F> static uint32_t fclass(FloatBits<F> a) {
+template<class F> static FP_INLINE uint32_t fclass(FloatBits<F> a) {
     using SF = FloatFormat<F>;
     bool neg = a & SF::SIGN;
     if (SF::is_nan(a)) {
@@ -1268,4 +1272,111 @@ void rv64_fpu_fma(Rv64SysHartState *h, uint32_t inst, bool neg_product, bool neg
         h->f_regs[r_dst] = hostfp_fma_d(a, b, c, rm, &fl);
     }
     h->fcsr |= (fl & 0x1F);
+}
+
+// V's 7-bit estimates (VFREC7, VFRSQRT7): the spec's tables, indexed by the leading fraction bits (and for the square
+// root the exponent's parity)
+static const uint8_t REC7[128] = {
+    127, 125, 123, 121, 119, 117, 116, 114, 112, 110, 109, 107, 105, 104, 102, 100, 99, 97, 96, 94, 93, 91, 90, 88,
+    87, 85, 84, 83, 81, 80, 79, 77, 76, 75, 74, 72, 71, 70, 69, 68, 66, 65, 64, 63, 62, 61, 60, 59, 58, 57, 56, 55,
+    54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 40, 39, 38, 37, 36, 35, 35, 34, 33, 32, 31, 31, 30,
+    29, 28, 28, 27, 26, 25, 25, 24, 23, 23, 22, 21, 21, 20, 19, 19, 18, 17, 17, 16, 15, 15, 14, 14, 13, 12, 12, 11,
+    11, 10, 9, 9, 8, 8, 7, 7, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0,
+};
+static const uint8_t RSQRT7[128] = {
+    52, 51, 50, 48, 47, 46, 44, 43, 42, 41, 40, 39, 38, 36, 35, 34, 33, 32, 31, 30, 30, 29, 28, 27, 26, 25, 24, 23,
+    23, 22, 21, 20, 19, 19, 18, 17, 16, 16, 15, 14, 14, 13, 12, 12, 11, 10, 10, 9, 9, 8, 7, 7, 6, 6, 5, 4, 4, 3, 3,
+    2, 2, 1, 1, 0, 127, 125, 123, 121, 119, 118, 116, 114, 113, 111, 109, 108, 106, 105, 103, 102, 100, 99, 97, 96,
+    95, 93, 92, 91, 90, 88, 87, 86, 85, 84, 83, 82, 80, 79, 78, 77, 76, 75, 74, 73, 72, 71, 70, 70, 69, 68, 67, 66,
+    65, 64, 63, 63, 62, 61, 60, 59, 59, 58, 57, 56, 56, 55, 54, 53,
+};
+
+// VFREC7 (sqrt false) or VFRSQRT7 of a: exact but for a reciprocal that overflows (a subnormal below 2^-(bias + 1)),
+// which gives the largest finite value or Inf by rm. A subnormal input is normalized (its exponent then 0 or below),
+// and a reciprocal below the normal range is the subnormal of the shifted estimate
+template<class F> static FloatBits<F> estimate7(FloatBits<F> a, bool sqrt, uint32_t rm, uint32_t *fl) {
+    using SF = FloatFormat<F>;
+    using U = FloatBits<F>;
+    constexpr int MB = (sizeof(F) == 4) ? 23 : 52, BIAS = (sizeof(F) == 4) ? 127 : 1023;
+    U sign = a & SF::SIGN;
+    uint32_t cls = fclass<F>(a);
+    if (cls & (sqrt ? 0x307 : 0x300)) { // a NaN, or below zero for the square root
+        *fl |= (cls & 0x200) ? 0 : FFLAG_NV;
+        return SF::QNAN;
+    } else if (cls & 0x18) { // a zero
+        *fl |= FFLAG_DZ;
+        return sign | SF::INF;
+    } else if (cls & 0x81) { // an infinity
+        return sign;
+    }
+    int e = int(a >> MB) & int(SF::EMAXFIELD);
+    U frac = a & SF::MMASK;
+    if (!e) {
+        int z = std::countl_zero(frac) - (8 * int(sizeof(U)) - MB);
+        e = -z;
+        frac = (frac << (z + 1)) & SF::MMASK;
+    }
+    if (sqrt) {
+        return (U((3 * BIAS - 1 - e) / 2) << MB) | (U(RSQRT7[((e & 1) << 6) | int(frac >> (MB - 6))]) << (MB - 7));
+    }
+    if (e < -1) {
+        *fl |= FFLAG_OF | FFLAG_NX;
+        bool to_max = (rm == RV_RTZ) || ((rm == RV_RDN) && !sign) || ((rm == RV_RUP) && sign);
+        return sign | (to_max ? SF::INF - 1 : SF::INF);
+    }
+    U sig = U(REC7[frac >> (MB - 7)]) << (MB - 7);
+    int out_e = 2 * BIAS - 1 - e;
+    if (out_e <= 0) {
+        sig = ((sig >> 1) | (U(1) << (MB - 1))) >> -out_e;
+        out_e = 0;
+    }
+    return sign | (U(out_e) << MB) | sig;
+}
+
+uint64_t rv64_fpu_elem(uint32_t op, bool dbl, uint64_t a, uint64_t b, uint64_t c, uint32_t rm, uint32_t *fl) {
+    uint32_t sa = uint32_t(a), sb = uint32_t(b);
+    switch (op) {
+        case RV64_FP_ADD: case RV64_FP_SUB: {
+            bool sub = op == RV64_FP_SUB;
+            return dbl ? hostfp_add_d(a, b, rm, fl, sub) : hostfp_add_s(sa, sb, rm, fl, sub);
+        }
+        case RV64_FP_MUL: return dbl ? hostfp_mul_d(a, b, rm, fl) : hostfp_mul_s(sa, sb, rm, fl);
+        case RV64_FP_DIV: return dbl ? hostfp_div_d(a, b, rm, fl) : hostfp_div_s(sa, sb, rm, fl);
+        case RV64_FP_SQRT: return dbl ? hostfp_sqrt_d(a, rm, fl) : hostfp_sqrt_s(sa, rm, fl);
+        case RV64_FP_FMA: return dbl ? hostfp_fma_d(a, b, c, rm, fl) : hostfp_fma_s(sa, sb, uint32_t(c), rm, fl);
+        case RV64_FP_MIN: case RV64_FP_MAX:
+            return dbl ? fmin_max<double>(a, b, op == RV64_FP_MAX, fl) : fmin_max<float>(sa, sb, op == RV64_FP_MAX, fl);
+        case RV64_FP_LE: case RV64_FP_LT: case RV64_FP_EQ:
+            return dbl ? fcmp<double>(a, b, op - RV64_FP_LE, fl) : fcmp<float>(sa, sb, op - RV64_FP_LE, fl);
+        case RV64_FP_CLASS: return dbl ? fclass<double>(a) : fclass<float>(sa);
+        case RV64_FP_REC7: case RV64_FP_RSQRT7:
+            return dbl ? estimate7<double>(a, op == RV64_FP_RSQRT7, rm, fl)
+                       : estimate7<float>(sa, op == RV64_FP_RSQRT7, rm, fl);
+        default: TTSIM_UNREACHABLE("fp op %u", op);
+    }
+}
+
+uint64_t rv64_fpu_convert(uint32_t from, uint32_t to, uint64_t a, uint32_t rm, uint32_t *fl) {
+    if (from <= RV64_FP_U64) { // r2 as FCVT.{S,D}.{W,WU,L,LU}'s, a 16-bit integer extended to 32
+        uint32_t r2 = ((from >= RV64_FP_I64) ? 2 : 0) | (from & 1);
+        uint64_t x = (from == RV64_FP_I16) ? uint64_t(int64_t(int16_t(a))) : (from == RV64_FP_U16) ? uint16_t(a) : a;
+        return (to == RV64_FP_D) ? hostfp_from_int_d(x, r2, rm, fl) : hostfp_from_int_s(x, r2, rm, fl);
+    }
+    if (to <= RV64_FP_U64) {
+        int bits = 16 << (to >> 1);
+        return (from == RV64_FP_D) ? hostfp_to_int(std::bit_cast<double>(a), rm, fl, bits, !(to & 1))
+                                   : hostfp_to_int(std::bit_cast<float>(uint32_t(a)), rm, fl, bits, !(to & 1));
+    }
+    if (from == RV64_FP_H) {
+        return from_16<float, 5, 10>(uint16_t(a), fl);
+    } else if (to == RV64_FP_H) {
+        return to_16<float, 5, 10>(uint32_t(a), rm, fl);
+    } else if (to == RV64_FP_D) {
+        return hostfp_cvt_d_s(uint32_t(a), rm, fl);
+    }
+    // to single: round to odd is toward zero with the last bit set where inexact (an overflow's largest finite value
+    // is odd already)
+    uint32_t f = 0, r = hostfp_cvt_s_d(a, (rm == RV64_FP_ROD) ? uint32_t(RV_RTZ) : rm, &f);
+    *fl |= f;
+    return r | ((rm == RV64_FP_ROD) && (f & FFLAG_NX));
 }

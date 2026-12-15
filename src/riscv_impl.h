@@ -14,6 +14,7 @@
 #define TT_ARCH_VERSION -1 // means "no TT hardware present"
 #include "rv64_system.h"
 #include "rv64_fpu.h"
+#include "rv64_vector.h"
 #else
 #include "sim.h"
 #endif
@@ -621,7 +622,7 @@ static void RV_XLEN_PREFIX(v_alu)(RiscvHartState *p_hart, uint32_t inst) {
 #if TT_ARCH_VERSION == 0
     TTSIM_ERROR(UndefinedBehavior, "Wormhole does not support V");
 #elif XLEN == 64
-    rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
+    rv64_vec_op(p_hart, inst);
 #else
     TTSIM_ERROR(UnsupportedFunctionality, "babyrisc non-compliant V extension is explicitly out of scope");
 #endif
@@ -952,7 +953,7 @@ template<class T> static void RV_XLEN_PREFIX(v_load)(RiscvHartState *p_hart, uin
 #if TT_ARCH_VERSION == 0
     TTSIM_ERROR(UndefinedBehavior, "Wormhole does not support V");
 #elif XLEN == 64
-    rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
+    rv64_vec_load(p_hart, inst);
 #else
     TTSIM_ERROR(UnsupportedFunctionality, "babyrisc non-compliant V extension is explicitly out of scope");
 #endif
@@ -962,7 +963,7 @@ template<class T> static void RV_XLEN_PREFIX(v_store)(RiscvHartState *p_hart, ui
 #if TT_ARCH_VERSION == 0
     TTSIM_ERROR(UndefinedBehavior, "Wormhole does not support V");
 #elif XLEN == 64
-    rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
+    rv64_vec_store(p_hart, inst);
 #else
     TTSIM_ERROR(UnsupportedFunctionality, "babyrisc non-compliant V extension is explicitly out of scope");
 #endif
@@ -1145,9 +1146,11 @@ static void RV_XLEN_PREFIX(fence_i)(RiscvHartState *p_hart, uint32_t inst) {
 
 static void RV_XLEN_PREFIX(ecall_ebreak)(RiscvHartState *p_hart, uint32_t inst) {
 #if TTSIM_RV64_SYSTEM
+    // H: in VS and VU, what HS-mode could execute but the mode may not is a virtual-instruction exception
+    uint64_t virt_inst = p_hart->virt ? EXC_VIRTUAL_INST : EXC_ILLEGAL_INST;
     if (inst == 0x00000073) { // ECALL
         uint64_t cause = (p_hart->priv == PRIV_M) ? EXC_ECALL_M :
-                         (p_hart->priv == PRIV_S) ? EXC_ECALL_S : EXC_ECALL_U;
+                         (p_hart->priv == PRIV_S) ? (p_hart->virt ? EXC_ECALL_VS : EXC_ECALL_S) : EXC_ECALL_U;
         rv64_sys_raise(p_hart, cause, 0);
     } else if (inst == 0x00100073) { // EBREAK
         rv64_sys_raise(p_hart, EXC_BREAKPOINT, 0); // xtval 0, as Ascalon writes (the pc is the other choice)
@@ -1157,13 +1160,20 @@ static void RV_XLEN_PREFIX(ecall_ebreak)(RiscvHartState *p_hart, uint32_t inst) 
         }
         rv64_sys_xret(p_hart, true);
     } else if (inst == 0x10200073) { // SRET
-        if ((p_hart->priv < PRIV_S) || ((p_hart->priv == PRIV_S) && (p_hart->mstatus & MSTATUS_TSR))) {
-            return rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
+        if (p_hart->priv < PRIV_S) {
+            return rv64_sys_raise(p_hart, virt_inst, inst);
+        }
+        if ((p_hart->priv == PRIV_S) &&
+            (p_hart->virt ? (p_hart->hstatus & HSTATUS_VTSR) : (p_hart->mstatus & MSTATUS_TSR))) {
+            return rv64_sys_raise(p_hart, virt_inst, inst);
         }
         rv64_sys_xret(p_hart, false);
     } else if (inst == 0x10500073) { // WFI
-        if ((p_hart->priv == PRIV_U) || ((p_hart->priv == PRIV_S) && (p_hart->mstatus & MSTATUS_TW))) {
+        if ((p_hart->priv != PRIV_M) && (p_hart->mstatus & MSTATUS_TW)) {
             return rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
+        }
+        if ((p_hart->priv == PRIV_U) || (p_hart->virt && (p_hart->hstatus & HSTATUS_VTW))) {
+            return rv64_sys_raise(p_hart, virt_inst, inst);
         }
         p_hart->wfi_retired = true;
         p_hart->steps_left = 0;
@@ -1173,18 +1183,34 @@ static void RV_XLEN_PREFIX(ecall_ebreak)(RiscvHartState *p_hart, uint32_t inst) 
         if ((inst == 0x00D00073) && (p_hart->priv != PRIV_M) && (p_hart->mstatus & MSTATUS_TW)) {
             return rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
         }
+        if ((inst == 0x00D00073) && p_hart->virt && (p_hart->hstatus & HSTATUS_VTW)) {
+            return rv64_sys_raise(p_hart, EXC_VIRTUAL_INST, inst);
+        }
         p_hart->reservation_valid = false;
         rv64_sys_pause_yield(p_hart);
     } else if (((inst & 0xFE007FFFu) == 0x12000073u) || ((inst & 0xFE007FFFu) == 0x16000073u)) {
         // SFENCE.VMA rs1, rs2, and SINVAL.VMA (Svinval), which invalidates the same entries at once
-        if ((p_hart->priv < PRIV_S) || ((p_hart->priv == PRIV_S) && (p_hart->mstatus & MSTATUS_TVM))) {
-            return rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
+        if (p_hart->priv < PRIV_S) {
+            return rv64_sys_raise(p_hart, virt_inst, inst);
+        }
+        if ((p_hart->priv == PRIV_S) &&
+            (p_hart->virt ? (p_hart->hstatus & HSTATUS_VTVM) : (p_hart->mstatus & MSTATUS_TVM))) {
+            return rv64_sys_raise(p_hart, virt_inst, inst);
         }
         rv64_sys_sfence(p_hart, p_hart->x_regs[bits<19,15>(inst)], p_hart->x_regs[bits<24,20>(inst)]);
+    } else if (((inst & 0xBA007FFFu) == 0x22000073u)) {
+        // HFENCE.VVMA, HFENCE.GVMA, HINVAL.VVMA, HINVAL.GVMA (Svinval): from M and HS (.GVMA not under mstatus.TVM)
+        if (p_hart->virt || (p_hart->priv == PRIV_U)) {
+            return rv64_sys_raise(p_hart, virt_inst, inst);
+        }
+        if ((p_hart->priv == PRIV_S) && bits<30,30>(inst) && (p_hart->mstatus & MSTATUS_TVM)) {
+            return rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
+        }
+        rv64_sys_sfence(p_hart, 0, 0);
     } else if ((inst == 0x18000073) || (inst == 0x18100073)) { // SFENCE.W.INVAL, SFENCE.INVAL.IR (Svinval)
         // They order SINVAL.VMA with the accesses around it, which here it needs no help with; TVM doesn't apply
         if (p_hart->priv == PRIV_U) {
-            return rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
+            return rv64_sys_raise(p_hart, virt_inst, inst);
         }
     } else {
         rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
@@ -1295,9 +1321,11 @@ static void rv64_csr_op(RiscvHartState *p_hart, uint32_t inst, uint64_t src, boo
     // Privilege + read-only enforcement (priv-spec 2.1, "CSR Address Mapping Conventions").
     // csr[9:8] encodes the lowest privilege that may access the CSR; csr[11:10]==3 marks it read-only.
     // A read-only write attempt (do_write true) and any access from too low a privilege both raise an
-    // illegal-instruction trap before any read/write side effect.
-    if (((csr >> 8) & 3) > p_hart->priv) {
-        return rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
+    // illegal-instruction trap before any read/write side effect. (H: HS-mode reaches level 2; VS and VU trap.)
+    if ((((csr >> 8) & 3) > p_hart->priv) || p_hart->virt) [[unlikely]] {
+        if (uint64_t cause = rv64_sys_csr_denied(p_hart, csr, do_write)) {
+            return rv64_sys_raise(p_hart, cause, inst);
+        }
     }
     if (do_write && ((csr >> 10) & 3) == 3) {
         return rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
@@ -1308,8 +1336,8 @@ static void rv64_csr_op(RiscvHartState *p_hart, uint32_t inst, uint64_t src, boo
         return rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
     }
 
-    // S-mode access to satp traps when mstatus.TVM is set. M-mode is exempt.
-    if ((csr == CSR_SATP) && (p_hart->priv == PRIV_S) && (p_hart->mstatus & MSTATUS_TVM)) {
+    // S-mode access to satp traps when mstatus.TVM is set. M-mode (and VS-mode) is exempt.
+    if ((csr == CSR_SATP) && (p_hart->priv == PRIV_S) && !p_hart->virt && (p_hart->mstatus & MSTATUS_TVM)) {
         return rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
     }
 
@@ -1548,9 +1576,30 @@ static void RV_XLEN_PREFIX(cbo)(RiscvHartState *p_hart, uint32_t inst) {
 #endif
 }
 
-// SYSTEM's funct3 4: Zimop's MOP.R.n and MOP.RR.n write zero to rd; the rest of the space is reserved
+// SYSTEM's funct3 4: H's HLV, HLVX and HSV, and Zimop's MOP.R.n and MOP.RR.n, which write zero to rd; the rest of
+// the space is reserved
 static void RV_XLEN_PREFIX(mop)(RiscvHartState *p_hart, uint32_t inst) {
 #if HAS_ZIMOP
+    if (bits<31,28>(inst) == 6) { // HLV.B/BU/H/HU/W/WU/D, HLVX.HU/WU (rs2 3), HSV.B/H/W/D (rd 0); from M, HS, U with HU
+        uint32_t size = 1u << bits<27,26>(inst), r2 = bits<24,20>(inst), r_dst = bits<11,7>(inst);
+        bool store = bits<25,25>(inst);
+        if (store ? (r_dst != 0) : ((r2 > 3) || (r2 == 2) || ((r2 == 3) && ((size == 1) || (size == 8))) || ((r2 == 1) && (size == 8)))) {
+            return rv64_sys_raise(p_hart, EXC_ILLEGAL_INST, inst);
+        }
+        if (p_hart->virt || ((p_hart->priv == PRIV_U) && !(p_hart->hstatus & HSTATUS_HU))) {
+            return rv64_sys_raise(p_hart, p_hart->virt ? EXC_VIRTUAL_INST : EXC_ILLEGAL_INST, inst);
+        }
+        uint64_t addr = p_hart->x_regs[bits<19,15>(inst)];
+        uint64_t data = store ? p_hart->x_regs[r2] : 0;
+        if (!rv64_sys_hlsv(p_hart, addr, &data, size, store, (!store && (r2 == 3)) ? 2 : 1)) {
+            return;
+        }
+        if (!store && r_dst) {
+            uint32_t sh = 64 - 8 * size;
+            p_hart->x_regs[r_dst] = r2 ? ((data << sh) >> sh) : uint64_t(int64_t(data << sh) >> sh);
+        }
+        return;
+    }
     if (((inst & 0xB3C0707F) != 0x81C04073) && ((inst & 0xB200707F) != 0x82004073)) {
         RV_ILLEGAL_INST(inst, UnimplementedFunctionality, "inst=0x%x", inst);
     }

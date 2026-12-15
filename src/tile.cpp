@@ -1106,6 +1106,9 @@ void risc_prefetch_ctrl_wr(uint32_t tile_id, uint32_t tensix_id, uint32_t data) 
             for (uint32_t rv32_id = 0; rv32_id < RV32_CORES_PER_T_TILE; rv32_id++) {
                 if (data & soft_reset_bits[rv32_id]) { // put core into reset
                     ttsim_rv32_set_core_active('T', tile_id, rv32_id, false);
+                    if ((rv32_id >= RV32_ID_TRISC0) && (rv32_id <= RV32_ID_TRISC2)) {
+                        tensix_mop_reset(&p_tile->tensix[0], rv32_id - RV32_ID_TRISC0);
+                    }
                     // The hardware discards the values in the mailboxes this core writes
                     for (uint32_t reader = 0; (rv32_id != RV32_ID_NCRISC) && (reader < 4); reader++) {
                         TTSIM_VERIFY(!p_tile->tensix[0].mailbox_has_data[rv32_id][reader], NonContractualBehavior,
@@ -1113,11 +1116,7 @@ void risc_prefetch_ctrl_wr(uint32_t tile_id, uint32_t tensix_id, uint32_t data) 
                     }
                 } else if (!ttsim_rv32_get_core_active('T', tile_id, rv32_id)) { // take core out of reset
                     ttsim_rv32_set_core_active('T', tile_id, rv32_id, true);
-                    rv32_reset_caches(&p_tile->rv32[rv32_id]);
-                    memset(p_tile->rv32[rv32_id].x_regs, 0, sizeof(p_tile->rv32[rv32_id].x_regs));
-#if TT_ARCH_VERSION == 1
-                    memset(p_tile->rv32[rv32_id].f_regs, 0, sizeof(p_tile->rv32[rv32_id].f_regs));
-#endif
+                    rv32_init(&p_tile->rv32[rv32_id], 'T', tile_id, rv32_id);
                     uint32_t reset_pc;
                     switch (rv32_id) {
                         case RV32_ID_BRISC: reset_pc = 0; break; // reset PC for brisc is always zero
@@ -1489,17 +1488,19 @@ static void noc_cmd_ctrl(uint32_t tile_id, uint32_t noc_instance, uint32_t cmd_b
         }
         for (uint32_t dst_y = dst_start_y; dst_y <= dst_end_y; dst_y++) {
             for (uint32_t dst_x = dst_start_x; dst_x <= dst_end_x; dst_x++) {
-                if ((p_tile->base.router_cfg_1[noc_instance] & (1ull << dst_x)) ||
-                    (p_tile->base.router_cfg_3[noc_instance] & (1ull << dst_y))) {
+                dst_coordinate = dst_x | (dst_y << 6);
+                // The source tile's own copy (BRCST_SRC_INCLUDE) turns back inside its NIU and is delivered whatever its
+                // broadcast opt-out masks hold. Every other receiver checks its own masks; the source's stand in for
+                // them, as every NIU should hold the same.
+                bool to_source = (dst_coordinate == src_coordinate);
+                if (to_source ? !bits<17,17>(noc_ctrl) :
+                        ((p_tile->base.router_cfg_1[noc_instance] & (1ull << dst_x)) ||
+                         (p_tile->base.router_cfg_3[noc_instance] & (1ull << dst_y)))) {
                     continue;
                 }
-                dst_coordinate = dst_x | (dst_y << 6);
                 auto [multicast_tile_type, multicast_tile_id] = coord_to_tile(dst_coordinate);
                 TTSIM_VERIFY(multicast_tile_type == 'T', UnsupportedFunctionality, "multicast: multicast_tile_type=%c", multicast_tile_type);
-                if ((multicast_tile_type == tile_type) && (multicast_tile_id == tile_id)) {
-                    if (!bits<17,17>(noc_ctrl)) { // to source tile with BRCST_SRC_INCLUDE not set
-                        continue;
-                    }
+                if (to_source) {
                     noc_check_self_overlap(src_addr, dst_addr, noc_at_len_be);
                 }
                 tile_wr_bytes(dst_coordinate, dst_addr, &p_tile->sram[src_addr], noc_at_len_be);
@@ -2274,7 +2275,7 @@ static std::pair<bool, uint32_t> t_tile_mmio_rd32(uint32_t tile_id, uint32_t ris
 #if TT_ARCH_VERSION >= 1
         case TENSIX_DST_BASE ... TENSIX_DST_LIMIT: {
             auto [tensix_id, pipe] = trisc_pipe(riscv_id);
-            return {true, tensix_dst_rd32(&g_t_tiles[tile_id].tensix[tensix_id], pipe, addr - TENSIX_DST_BASE)};
+            return {true, tensix_dst_window_load(&g_t_tiles[tile_id].tensix[tensix_id], pipe, addr - TENSIX_DST_BASE, 4)};
         }
 #endif
         case TENSIX_REGFILE_BASE ... TENSIX_REGFILE_LIMIT:
@@ -2413,8 +2414,8 @@ static bool e_tile_mmio_wr32(uint32_t tile_id, uint64_t addr, uint32_t data) {
                 // seeds it with the base fw entry on multi-chip builds, so 0 means "nothing to
                 // run": single-chip, or metal never set up the idle erisc.
                 if (p_tile->ierisc_reset_pc) {
+                    rv32_init(&p_tile->rv32[0], 'E', tile_id, 0);
                     p_tile->rv32[0].pc = p_tile->ierisc_reset_pc;
-                    rv32_reset_caches(&p_tile->rv32[0]);
                     ttsim_rv32_set_core_active('E', tile_id, 0, true);
                 }
             }
@@ -2426,8 +2427,8 @@ static bool e_tile_mmio_wr32(uint32_t tile_id, uint64_t addr, uint32_t data) {
                 // never set it up -- mirrors the primary erisc guard above (without this,
                 // erisc1 runs from a garbage PC with an invalid stack pointer).
                 if (p_tile->subordinate_ierisc_reset_pc) {
+                    rv32_init(&p_tile->rv32[1], 'E', tile_id, 1);
                     p_tile->rv32[1].pc = p_tile->subordinate_ierisc_reset_pc;
-                    rv32_reset_caches(&p_tile->rv32[1]);
                     ttsim_rv32_set_core_active('E', tile_id, 1, true);
                 }
             }
@@ -2436,8 +2437,8 @@ static bool e_tile_mmio_wr32(uint32_t tile_id, uint64_t addr, uint32_t data) {
             if (data == 0x800) { // Put core into reset
                 ttsim_rv32_set_core_active('E', tile_id, 0, false);
             } else if (!ttsim_rv32_get_core_active('E', tile_id, 0)) { // Take core out of reset
+                rv32_init(&p_tile->rv32[0], 'E', tile_id, 0);
                 p_tile->rv32[0].pc = p_tile->ierisc_reset_pc;
-                rv32_reset_caches(&p_tile->rv32[0]);
                 ttsim_rv32_set_core_active('E', tile_id, 0, true);
             }
 #endif
@@ -2505,8 +2506,8 @@ std::pair<bool, uint32_t> tile_mmio_rd32(char tile_type, uint32_t tile_id, uint3
 std::pair<bool, uint32_t> tile_mmio_rd16(char tile_type, uint32_t tile_id, uint32_t riscv_id, uint64_t addr) {
     TTSIM_VERIFY((tile_type == 'T') && (addr >= TENSIX_DST_BASE) && (addr <= TENSIX_DST_LIMIT), UnsupportedFunctionality,
         "16-bit MMIO loads outside Dst: addr=0x%llx", addr);
-    auto [done, data] = tile_mmio_rd32(tile_type, tile_id, riscv_id, addr & ~uint64_t(3));
-    return {done, (data >> (8 * (addr & 3))) & 0xFFFF};
+    auto [tensix_id, pipe] = trisc_pipe(riscv_id);
+    return {true, tensix_dst_window_load(&g_t_tiles[tile_id].tensix[tensix_id], pipe, addr - TENSIX_DST_BASE, 2)};
 }
 #endif
 

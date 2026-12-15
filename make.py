@@ -294,7 +294,7 @@ def detect_host() -> SimpleNamespace:
     return SimpleNamespace(os=os_map[system], arch=arch_map[machine])
 
 class EvalContext:
-    __slots__ = ('cwd', 'env', 'host', 'path')
+    __slots__ = ('cwd', 'env', 'host', 'path', 'shlex')
     def rule(self, outputs, inputs, *, cmd=None, depfile=None, order_only_inputs=None,
              msvc_show_includes=False, allow_output=False, output_exclude=None, latency=1) -> None:
         frame = inspect.currentframe()
@@ -512,6 +512,7 @@ def main() -> None:
     ctx.host = detect_host()
     ctx.env = parse_env_args(args.env)
     ctx.path = SimpleNamespace(expanduser=os.path.expanduser) # XXX temporary hole permitted in our sandbox to allow tasks to access ~
+    ctx.shlex = SimpleNamespace(quote=shlex.quote) # for rules that assemble a shell command line
     global default_subprocess_env
     default_subprocess_env = os.environ.copy() if args.inherit_env else minimal_env(ctx) # use hermetic environment unless overridden by --inherit-env
     (visited_files, visited_dirs) = (set(), set())

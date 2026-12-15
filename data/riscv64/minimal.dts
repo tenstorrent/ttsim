@@ -30,10 +30,10 @@
             status = "okay";
             compatible = "riscv";
             riscv,isa-base = "rv64i";
-            riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "zicbom", "zicbop", "zicboz", "zicntr", "zicond",
-                "zicsr", "zifencei", "zihintntl", "zihintpause", "zihpm", "zimop", "zawrs", "zfa", "zfbfmin", "zfh",
-                "zfhmin", "zcb", "zcmop", "zba", "zbb", "zbs", "zkr", "smmpm", "smnpm", "sscofpmf", "ssnpm", "ssqosid",
-                "sstc", "svinval", "svpbmt", "svnapot", "svvptc";
+            riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "v", "h", "zicbom", "zicbop", "zicboz", "zicntr",
+                "zicond", "zicsr", "zifencei", "zihintntl", "zihintpause", "zihpm", "zimop", "zawrs", "zfa", "zfbfmin",
+                "zfh", "zfhmin", "zcb", "zcmop", "zba", "zbb", "zbs", "zkr", "zvbb", "zvfhmin", "zvkb", "zvkt", "smmpm", "smnpm", "smstateen", "sscofpmf", "ssnpm",
+                "ssqosid", "sstc", "svade", "svadu", "svinval", "svpbmt", "svnapot", "svvptc";
             riscv,cbom-block-size = <64>;
             riscv,cbop-block-size = <64>;
             riscv,cboz-block-size = <64>;

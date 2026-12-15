@@ -32,7 +32,12 @@ static_assert(sizeof(TlbEntry) == 16, "L1 TLB entry must stay 16 bytes");
 #define PMP_A_NAPOT 0x18u
 #define PMP_L 0x80u
 #define PMPADDR_MASK ((1ull << 54) - 1) // pmpaddr holds physical address bits 55:2
+#define VLENB 32u // V: VLEN 256, as Ascalon's
 #define HPM_N 11u // mcycle, (time), minstret and the eight event counters, mhpmcounter3-10
+// H: the S-level registers each world (HS-mode, and the guest's VS-mode) has a copy of, kept in alt[] while the other
+// world's are live
+enum { ALT_STATUS, ALT_STVEC, ALT_SSCRATCH, ALT_SEPC, ALT_SCAUSE, ALT_STVAL, ALT_SATP, ALT_N };
+#define XLATE_VIRT 15u // xlate_mode while loads and stores are translated in two stages
 
 struct PmpSeg { // physical addresses [lo, last] whose first matching PMP entry is the same one (or none)
     uint64_t lo;
@@ -46,6 +51,7 @@ struct L2TlbEntry {
     uint64_t pa_page;
     uint64_t pte;
     uint32_t pmp_allow; // what PMP allows S/U on the whole page (PmpSeg::allow's bits 0-2), 0 if it varies
+    uint32_t gpte; // H, an entry of the guest's: its G-stage leaf's bits 7:0
 };
 
 struct Rv64SysHartState {
@@ -72,6 +78,7 @@ struct Rv64SysHartState {
     uint64_t mcountinhibit;
     uint64_t menvcfg;
     uint64_t mseccfg;
+    uint64_t mstateen[4]; // Smstateen
     uint64_t seed_count; // Zkr: seed reads so far
     uint64_t stvec;
     uint64_t sscratch;
@@ -82,6 +89,29 @@ struct Rv64SysHartState {
     uint64_t srmcfg; // Ssqosid
     uint64_t scounteren;
     uint64_t senvcfg;
+    uint64_t sstateen0; // as written: it reads masked by mstateen0
+    // H. While V (virt) is set, mstatus's S-level fields, stvec, sscratch, sepc, scause, stval and satp are the guest's
+    // (vsstatus, vstvec, ...) and HS-mode's wait in alt[]; while V is clear, alt[] holds the guest's
+    bool virt;
+    uint64_t alt[ALT_N];
+    uint64_t vs_own; // while V is set: vsstatus's own FS, VS and MXR (mstatus has FS and VS Off where either world's
+                     // is Off, else Initial until an instruction makes them Dirty, and MXR set where either's is)
+    uint64_t hstatus;
+    uint64_t hedeleg;
+    uint64_t hideleg;
+    uint64_t hvip; // VSTIP and VSEIP as written (VSSIP is mip's)
+    uint64_t hcounteren;
+    uint64_t htimedelta;
+    uint64_t htval;
+    uint64_t htinst;
+    uint64_t hgatp;
+    uint64_t henvcfg;
+    uint64_t hstateen[4]; // as written: they read masked by mstateen0-3
+    uint64_t mtval2;
+    uint64_t mtinst;
+    uint64_t vstimecmp;
+    uint64_t trap_gpa; // set by the walk that raises a guest-page fault: the guest physical address >> 2
+    uint32_t trap_implicit; // ... and 1 (a read) or 2 (a write) when it was a VS-stage PTE's access
     uint32_t fcsr;
     uint8_t pmpcfg[PMP_N];
     uint64_t pmpaddr[PMP_N];
@@ -107,6 +137,11 @@ struct Rv64SysHartState {
     bool wfi_sleeping;
     bool trap_pending;
     bool faults_as_store; // during CBO.CLEAN/FLUSH/INVAL: their load-like checks raise store faults
+    bool faults_quiet; // a vector fault-only-first load past element 0: a fault only sets faulted
+    bool faulted;
+    uint8_t hlv; // H: during HLV or HSV 1, HLVX 2: the access is the guest's (the hart is in alt[]'s world otherwise)
+    uint64_t quiet_cause; // the fault a faults_quiet access raised
+    uint64_t quiet_tval;
     uint64_t trap_npc;
     uint64_t pc_adjust;
     uint64_t irq_deliverable;
@@ -131,6 +166,14 @@ struct Rv64SysHartState {
     bool access_atomic; // the access being translated is an LR, SC or AMO
     uint64_t mmio_va_page; // the virtual page of the last translation to a page outside DRAM
     uint64_t pm_keep; // the address bits pointer masking keeps for loads and stores now (all ones: none masked)
+    uint32_t xlate_mode; // how loads and stores below M-mode are translated now: satp's mode, or XLATE_VIRT
+    // V (rv64_vector.cpp): v0-v31, VLENB bytes each, element i of a SEW-bit vector at bytes [i * SEW / 8, ...)
+    alignas(32) uint8_t vreg[32][VLENB];
+    uint64_t vtype; // bit 63: vill
+    uint64_t vl;
+    uint64_t vstart;
+    uint32_t vxrm;
+    uint32_t vxsat;
 };
 
 static inline uint8_t *rv64_dtlb_host(Rv64SysHartState *p_hart, uint64_t vaddr, uint32_t size, bool is_store) {
@@ -151,6 +194,7 @@ static inline uint8_t *rv64_dtlb_host(Rv64SysHartState *p_hart, uint64_t vaddr, 
 // Translate+access; on fault, set the hart's pending trap and return false.
 bool rv64_sys_load(Rv64SysHartState *p_hart, uint64_t vaddr, void *dst, uint32_t size);
 bool rv64_sys_store(Rv64SysHartState *p_hart, uint64_t vaddr, const void *src, uint32_t size);
+bool rv64_sys_store_check(Rv64SysHartState *p_hart, uint64_t vaddr, uint32_t size);
 
 // LR/SC/AMO target check: true only if vaddr translates to DRAM. A device/MMIO target raises an
 // access fault (LR -> load-access, else store/AMO-access); a translation fault sets its own trap.
@@ -158,12 +202,15 @@ bool rv64_sys_atomic_dram(Rv64SysHartState *p_hart, uint64_t vaddr, uint32_t siz
 // A misaligned LR/SC/AMO: an access fault (no atomicity granule), after every page's translation and PMP faults.
 void rv64_sys_atomic_misaligned(Rv64SysHartState *p_hart, uint64_t vaddr, uint32_t size, bool is_load);
 uint64_t rv64_sys_pm_addr(const Rv64SysHartState *p_hart, uint64_t vaddr);
+// H: HLV, HLVX or HSV's access (hlv: 1, or 2 for HLVX): as VS or VU (hstatus.SPVP), translated in two stages
+bool rv64_sys_hlsv(Rv64SysHartState *p_hart, uint64_t vaddr, void *data, uint32_t size, bool store, uint32_t hlv);
 
 // Physical access used by loaders, device DMA, and page-table walks (no translation, no trap).
 void rv64_phys_read(RvSystem *p_sys, uint64_t paddr, void *dst, uint32_t size);
 void rv64_phys_write(RvSystem *p_sys, uint64_t paddr, const void *src, uint32_t size);
 bool rv64_sys_in_dram(RvSystem *p_sys, uint64_t paddr, uint64_t size);
 
+uint64_t rv64_sys_csr_denied(Rv64SysHartState *p_hart, uint32_t csr, bool write);
 uint64_t rv64_sys_read_csr(Rv64SysHartState *p_hart, uint32_t csr, bool *ok);
 void rv64_sys_write_csr(Rv64SysHartState *p_hart, uint32_t csr, uint64_t val, bool *ok);
 void rv64_sys_raise(Rv64SysHartState *p_hart, uint64_t cause, uint64_t tval);

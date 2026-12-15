@@ -23,6 +23,7 @@
 
 #define MENVCFG_STCE (1ull << 63) // Sstc: stimecmp drives mip.STIP
 #define MENVCFG_PBMTE (1ull << 62) // Svpbmt: a leaf PTE's bits 62:61 are its PBMT
+#define MENVCFG_ADUE (1ull << 61) // Svadu: the walk sets a leaf's A and D (else Svade: a page fault)
 #define PBMT_IO 2
 
 #define CLINT_BASE   0x02000000ull
@@ -167,8 +168,8 @@ static void check_interrupts(Rv64SysHartState *p_hart);
 static void pmp_update(Rv64SysHartState *h);
 static inline void clear_load_reservations_if_overlap(RvSystem *p_sys, const Rv64SysHartState *storer,
                                                       uint64_t pa, uint64_t len);
-static void hpm_update(Rv64SysHartState *h, uint64_t inc);
-static void pm_update(Rv64SysHartState *h);
+static void hxlate_update(Rv64SysHartState *h, uint64_t inc);
+static void xlate_update(Rv64SysHartState *h);
 static inline uint64_t current_insn_pc(const Rv64SysHartState *p_hart);
 
 static inline void tlb_flush_l1(Rv64SysHartState *p_hart) {
@@ -208,15 +209,18 @@ RvSystem *rv64_sys_create(uint64_t dram_base, uint64_t dram_size, uint32_t num_h
         p_hart->hart_id = i;
         p_hart->priv = PRIV_M;
         pmp_update(p_hart); // no PMP entry is active at reset
-        // misa: RV64 (MXL=2) with extensions IMAFDC and B (Zba, Zbb, Zbs)
+        // misa: RV64 (MXL=2) with extensions IMAFDC, B (Zba, Zbb, Zbs), V and H
         const uint64_t ext = (1u << ('I' - 'A')) | (1u << ('M' - 'A')) | (1u << ('A' - 'A')) | (1u << ('B' - 'A')) |
-                             (1u << ('F' - 'A')) | (1u << ('D' - 'A')) | (1u << ('C' - 'A')) |
-                             (1u << ('S' - 'A')) | (1u << ('U' - 'A'));
+                             (1u << ('F' - 'A')) | (1u << ('D' - 'A')) | (1u << ('C' - 'A')) | (1u << ('V' - 'A')) |
+                             (1u << ('H' - 'A')) | (1u << ('S' - 'A')) | (1u << ('U' - 'A'));
         p_hart->misa = (2ull << 62) | ext;
         p_hart->mstatus = MSTATUS_UXL | MSTATUS_SXL; // 64-bit S/U
         p_hart->stimecmp = 0xFFFFFFFFull;
-        hpm_update(p_hart, 0);
-        pm_update(p_hart);
+        p_hart->vstimecmp = 0xFFFFFFFFull;
+        p_hart->mideleg = MIP_VS; // read-only one with H
+        p_hart->vtype = 1ull << 63; // vill
+        hxlate_update(p_hart, 0);
+        xlate_update(p_hart);
     }
     return p_sys;
 }
@@ -266,9 +270,10 @@ void rv64_sys_pause_yield(Rv64SysHartState *p_hart) {
     }
 }
 
-// Recompute the (derived) SD bit from FS/XS, keeping mstatus self-consistent after any change.
+// Recompute the (derived) SD bit from FS/VS/XS, keeping mstatus self-consistent after any change.
 static inline void rv64_normalize_mstatus(uint64_t *mstatus) {
-    bool dirty = ((*mstatus & MSTATUS_FS) == MSTATUS_FS) || ((*mstatus & MSTATUS_XS) == MSTATUS_XS);
+    bool dirty = ((*mstatus & MSTATUS_FS) == MSTATUS_FS) || ((*mstatus & MSTATUS_VS) == MSTATUS_VS) ||
+                 ((*mstatus & MSTATUS_XS) == MSTATUS_XS);
     if (dirty) {
         *mstatus |= MSTATUS_SD;
     } else {
@@ -1162,7 +1167,8 @@ static inline uint64_t access_fault_cause(MemAccess acc) {
     return (acc == MemAccess::Fetch) ? EXC_INST_ACCESS : (acc == MemAccess::Store) ? EXC_STORE_ACCESS : EXC_LOAD_ACCESS;
 }
 
-static inline bool pte_access_ok(const Rv64SysHartState *h, uint64_t pte, MemAccess acc, uint32_t eff_priv) {
+// st: the status whose SUM and MXR apply (mstatus's, or in two-stage translation the guest's)
+static inline bool pte_access_ok(uint64_t st, uint64_t pte, MemAccess acc, uint32_t eff_priv) {
     if (!(pte & PTE_A)) {
         return false;
     }
@@ -1174,22 +1180,22 @@ static inline bool pte_access_ok(const Rv64SysHartState *h, uint64_t pte, MemAcc
         return (pte & PTE_X) && (eff_priv == PRIV_S ? !u : u);
     }
     if (acc == MemAccess::Load) {
-        bool allow_r = (pte & PTE_R) || ((h->mstatus & MSTATUS_MXR) && (pte & PTE_X));
-        return allow_r && (eff_priv == PRIV_S ? (!u || (h->mstatus & MSTATUS_SUM)) : u);
+        bool allow_r = (pte & PTE_R) || ((st & MSTATUS_MXR) && (pte & PTE_X));
+        return allow_r && (eff_priv == PRIV_S ? (!u || (st & MSTATUS_SUM)) : u);
     }
-    return (pte & PTE_W) && (eff_priv == PRIV_S ? (!u || (h->mstatus & MSTATUS_SUM)) : u);
+    return (pte & PTE_W) && (eff_priv == PRIV_S ? (!u || (st & MSTATUS_SUM)) : u);
 }
 
 static inline uint64_t l2_tlb_tag(const Rv64SysHartState *h) {
     return (h->satp & ((1ull << 60) - 1)) | TLB_VALID_BIT;
 }
 
-// A PTE's bits 63:54 are reserved (no Svrsw60t59b) but for a leaf's PBMT (Svpbmt: bits 62:61, with menvcfg.PBMTE,
-// not its reserved value 3) and N (Svnapot: bit 63, on a 4 KiB leaf whose PPN ends 1000, a 64 KiB page)
-static bool pte_high_bits_ok(const Rv64SysHartState *h, uint64_t pte, int lv) {
+// A PTE's bits 63:54 are reserved (no Svrsw60t59b) but for a leaf's PBMT (Svpbmt: bits 62:61, with the envcfg's
+// PBMTE, not its reserved value 3) and N (Svnapot: bit 63, on a 4 KiB leaf whose PPN ends 1000, a 64 KiB page)
+static bool pte_high_bits_ok(uint64_t envcfg, uint64_t pte, int lv) {
     uint64_t hi = pte >> 54;
     if (pte & (PTE_R | PTE_X)) {
-        if ((h->menvcfg & MENVCFG_PBMTE) && (((pte >> 61) & 3) != 3)) {
+        if ((envcfg & MENVCFG_PBMTE) && (((pte >> 61) & 3) != 3)) {
             hi &= ~(3ull << 7);
         }
         if ((lv == 0) && (((pte >> 10) & 0xF) == 8)) {
@@ -1207,137 +1213,218 @@ static bool pbmt_refuses(const Rv64SysHartState *h, uint64_t pte, uint64_t vaddr
            (h->access_atomic || ((((pte >> 61) & 3) == PBMT_IO) && ((vaddr & (size - 1)) || h->access_crosses)));
 }
 
-static __attribute__((noinline)) bool translate_slow(Rv64SysHartState *h, uint64_t vaddr, MemAccess acc,
-    uint32_t size, uint32_t eff_priv, uint64_t vpn_full, uint64_t *paddr, bool *page_ok) {
-    uint32_t mode = (h->satp >> SATP_MODE_SHIFT) & 15;
-    TTSIM_VERIFY(mode == SATP_MODE_SV39, UnimplementedFunctionality, "satp mode=%d (only Sv39 supported)", mode);
-    if ((acc != MemAccess::Fetch) && (h->pm_keep != ~0ull)) { // pointer masking (pm_update())
-        vaddr = uint64_t(int64_t(vaddr << 7) >> 7);
-        vpn_full = vaddr >> 12;
-    }
+// A first-stage (Sv39) translation's inputs: satp, the status whose SUM and MXR apply, and the envcfg whose PBMTE
+// and ADUE apply; for the guest's VS-stage (virt): vsatp, the guest's status and henvcfg
+struct XlateCtx {
+    uint64_t atp;
+    uint64_t st;
+    uint64_t envcfg;
+    bool virt;
+    bool hlvx; // HLVX: a load that needs execute permission instead of read
+};
 
+// H: whether a G-stage leaf (its bits 7:0) allows an access of kind acc (mxr: HS-mode's MXR); all as U-mode
+static inline bool gpte_ok(uint32_t gpte, MemAccess acc, bool mxr) {
+    bool kind = (acc == MemAccess::Fetch) ? (gpte & PTE_X) : (acc == MemAccess::Store) ? (gpte & PTE_W) :
+                ((gpte & PTE_R) || (mxr && (gpte & PTE_X)));
+    return kind && (gpte & PTE_U) && (gpte & PTE_A) && ((acc != MemAccess::Store) || (gpte & PTE_D));
+}
+
+// H: the G-stage (hgatp Sv39x4, or Bare) translation of guest physical address gpa for an access of kind acc whose
+// faults are of kind orig at vaddr. implicit: 1 for a VS-stage PTE's read, which (as Ascalon) needs R only and with
+// menvcfg.ADUE also sets the leaf's D; 2 for its A/D update. A fault is a guest-page fault of orig's kind, with the
+// guest physical address for htval and mtval2 (and an implicit access's pseudoinstruction for htinst and mtinst), or
+// an access fault. *gpte: the leaf.
+static bool gstage(Rv64SysHartState *h, uint64_t gpa, MemAccess acc, MemAccess orig, uint64_t vaddr, uint32_t implicit,
+    uint64_t *hpa, uint64_t *gpte) {
+    *hpa = gpa;
+    *gpte = PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D;
+    if (!(h->hgatp >> SATP_MODE_SHIFT)) {
+        return true;
+    }
+    uint64_t fault_cause = (orig == MemAccess::Fetch) ? EXC_INST_GUEST_PAGE_FAULT :
+                           (orig == MemAccess::Store) ? EXC_STORE_GUEST_PAGE_FAULT : EXC_LOAD_GUEST_PAGE_FAULT;
+    bool mxr = ((h->virt ? h->alt[ALT_STATUS] : h->mstatus) & MSTATUS_MXR) && !implicit;
+    bool hlvx = (h->hlv == 2) && !implicit; // execute permission for HLVX's own read
+    uint64_t vpn[3] = {(gpa >> 12) & 0x1FF, (gpa >> 21) & 0x1FF, (gpa >> 30) & 0x7FF}; // a 16 KiB root table
+    uint64_t a = (h->hgatp & ((1ull << 44) - 1) & ~3ull) << 12;
+    uint64_t pte = 0, pte_addr = 0;
+    int lv = 2;
+    for (; (gpa >> 41) == 0; lv--) {
+        pte_addr = a + vpn[lv] * 8;
+        if (!in_dram(h->p_sys, pte_addr, 8) || !pmp_ok(h, pte_addr, 8, MemAccess::Load, PRIV_S)) {
+            rv64_sys_raise(h, access_fault_cause(orig), vaddr);
+            return false;
+        }
+        rv64_phys_read(h->p_sys, pte_addr, &pte, 8);
+        if (!(pte & PTE_V) || (!(pte & PTE_R) && (pte & PTE_W)) || ((pte >> 54) && !pte_high_bits_ok(h->menvcfg, pte, lv)) ||
+            (!(pte & (PTE_R | PTE_X)) && (pte & (PTE_D | PTE_A | PTE_U)))) {
+            break;
+        }
+        if (pte & (PTE_R | PTE_X)) { // a leaf: aligned, U, the access's permission, then A and D
+            uint64_t ppn = (pte >> 10) & ((1ull << 44) - 1);
+            if (((lv > 0) && (ppn & ((1ull << (9 * lv)) - 1))) || !(pte & PTE_U) ||
+                !((implicit == 1) ? (pte & PTE_R) : hlvx ? (pte & PTE_X) : gpte_ok(uint32_t(pte) | PTE_A | PTE_D, acc, mxr))) {
+                break;
+            }
+            uint64_t need = PTE_A | ((acc == MemAccess::Store) ? PTE_D : 0);
+            if (((pte & need) != need) && !(h->menvcfg & MENVCFG_ADUE)) {
+                break; // Svade
+            }
+            bool dirty = (implicit == 1) && (h->menvcfg & MENVCFG_ADUE); // with Svadu, as Ascalon: a PTE's read too
+            uint64_t newpte = pte | need | (dirty ? PTE_D : 0);
+            if (newpte != pte) {
+                if (!pmp_ok(h, pte_addr, 8, MemAccess::Store, PRIV_S)) {
+                    rv64_sys_raise(h, access_fault_cause(orig), vaddr);
+                    return false;
+                }
+                rv64_phys_write(h->p_sys, pte_addr, &newpte, 8);
+                if (h->p_sys->num_harts > 1) {
+                    clear_load_reservations_if_overlap(h->p_sys, h, pte_addr, 8);
+                }
+                pte = newpte;
+            }
+            if (lv == 0 && (pte >> 63)) { // a 64 KiB NAPOT page
+                ppn = (ppn & ~0xFull) | (vpn[0] & 0xF);
+            }
+            uint64_t low = (1ull << (12 + 9 * lv)) - 1;
+            *hpa = ((ppn << 12) & ~low) | (gpa & low);
+            *gpte = pte;
+            return true;
+        }
+        a = ((pte >> 10) & ((1ull << 44) - 1)) << 12;
+        if (lv == 0) {
+            break;
+        }
+    }
+    h->trap_gpa = gpa >> 2;
+    h->trap_implicit = implicit;
+    rv64_sys_raise(h, fault_cause, vaddr);
+    return false;
+}
+
+// The Sv39 walk of vaddr: true with the leaf PTE and the physical page, else false with the fault raised
+static inline __attribute__((always_inline)) bool walk(Rv64SysHartState *h, const XlateCtx &c, uint64_t vaddr,
+    MemAccess acc, uint32_t size, uint32_t eff_priv, uint64_t *pte_out, uint64_t *ppn_base) {
     uint64_t fault_cause = (acc == MemAccess::Fetch) ? EXC_INST_PAGE_FAULT :
                            (acc == MemAccess::Store) ? EXC_STORE_PAGE_FAULT : EXC_LOAD_PAGE_FAULT;
     uint64_t access_cause = access_fault_cause(acc);
-
-    L2TlbEntry *l2 = &h->l2tlb[vpn_full & (L2TLB_N - 1)];
-    uint64_t l2tag = l2_tlb_tag(h);
-    uint64_t ppn_base;
-    uint32_t pmp_allow;
-    if ((l2->tag == l2tag) && (l2->vpn == vpn_full) && pte_access_ok(h, l2->pte, acc, eff_priv)) {
-        ppn_base = l2->pa_page;
-        pmp_allow = l2->pmp_allow;
-    } else {
-        if (((int64_t(vaddr) >> 38) != 0) && ((int64_t(vaddr) >> 38) != -1)) { // bits 63:39 must equal bit 38
-            rv64_sys_raise(h, fault_cause, vaddr);
+    if (((int64_t(vaddr) >> 38) != 0) && ((int64_t(vaddr) >> 38) != -1)) { // bits 63:39 must equal bit 38
+        rv64_sys_raise(h, fault_cause, vaddr);
+        return false;
+    }
+    uint64_t vpn[3] = {(vaddr >> 12) & 0x1FF, (vaddr >> 21) & 0x1FF, (vaddr >> 30) & 0x1FF};
+    uint64_t pte = 0, pte_addr = 0;
+    uint32_t level = 0;
+    uint64_t a = (c.atp & ((1ull << 44) - 1)) << 12; // root page table physical address
+    bool found = false;
+    uint64_t pte_gpa = 0, gpte;
+    for (int lv = 2; lv >= 0; lv--) {
+        pte_addr = a + vpn[lv] * 8;
+        pte_gpa = pte_addr;
+        if (c.virt && !gstage(h, pte_gpa, MemAccess::Load, acc, vaddr, 1, &pte_addr, &gpte)) {
             return false;
         }
-        uint64_t vpn[3] = {(vaddr >> 12) & 0x1FF, (vaddr >> 21) & 0x1FF, (vaddr >> 30) & 0x1FF};
-        uint64_t pte = 0, pte_addr = 0;
-        uint32_t level = 0;
-        uint64_t a = (h->satp & ((1ull << 44) - 1)) << 12; // root page table physical address
-        bool found = false;
-        for (int lv = 2; lv >= 0; lv--) {
-            pte_addr = a + vpn[lv] * 8;
-            // a PTE read outside memory, or that PMP denies S-mode, is an access fault of the access's type
-            if (!in_dram(h->p_sys, pte_addr, 8) || !pmp_ok(h, pte_addr, 8, MemAccess::Load, PRIV_S)) {
-                rv64_sys_raise(h, access_cause, vaddr);
-                return false;
-            }
-            rv64_phys_read(h->p_sys, pte_addr, &pte, 8);
-            // Bits 63:54 are reserved but for a leaf's PBMT and N (pte_high_bits_ok()), and so are D, A and U in a
-            // non-leaf PTE
-            if (!(pte & PTE_V) || (!(pte & PTE_R) && (pte & PTE_W)) || ((pte >> 54) && !pte_high_bits_ok(h, pte, lv)) ||
-                (!(pte & (PTE_R | PTE_X)) && (pte & (PTE_D | PTE_A | PTE_U)))) {
-                rv64_sys_raise(h, fault_cause, vaddr);
-                return false;
-            }
-            if (pte & (PTE_R | PTE_X)) { // leaf
-                uint64_t ppn = (pte >> 10) & ((1ull << 44) - 1);
-                if ((lv > 0) && (ppn & ((1ull << (9 * lv)) - 1))) { // misaligned superpage
-                    rv64_sys_raise(h, fault_cause, vaddr);
-                    return false;
-                }
-                level = uint32_t(lv);
-                found = true;
-                break;
-            }
-            a = (((pte >> 10) & ((1ull << 44) - 1)) << 12); // descend to next level
-        }
-        if (!found) { // ran out of levels
-            rv64_sys_raise(h, fault_cause, vaddr);
-            return false;
-        }
-
-        // leaf permission (kind + U/S + SUM/MXR)
-        bool ok;
-        if (acc == MemAccess::Fetch) {
-            ok = pte & PTE_X;
-        } else if (acc == MemAccess::Store) {
-            ok = pte & PTE_W;
-        } else {
-            ok = (pte & PTE_R) || ((h->mstatus & MSTATUS_MXR) && (pte & PTE_X));
-        }
-        bool user_page = pte & PTE_U;
-        if ((eff_priv == PRIV_U) && !user_page) {
-            ok = false;
-        }
-        if ((eff_priv == PRIV_S) && user_page) {
-            if ((acc == MemAccess::Fetch) || !(h->mstatus & MSTATUS_SUM)) {
-                ok = false;
-            }
-        }
-        if (!ok) {
-            rv64_sys_raise(h, fault_cause, vaddr);
-            return false;
-        }
-        // set A (and D on store); set-on-access, written once.
-        uint64_t newpte = pte | PTE_A | ((acc == MemAccess::Store) ? PTE_D : 0);
-        if (newpte != pte) {
-            if (!pmp_ok(h, pte_addr, 8, MemAccess::Store, PRIV_S)) {
-                rv64_sys_raise(h, access_cause, vaddr);
-                return false;
-            }
-            rv64_phys_write(h->p_sys, pte_addr, &newpte, 8);
-            if (h->p_sys->num_harts > 1) { // a PTE A/D write is a store too (cross-hart only)
-                clear_load_reservations_if_overlap(h->p_sys, h, pte_addr, 8);
-            }
-            pte = newpte;
-        }
-        if ((pte & (3ull << 61)) && pbmt_refuses(h, pte, vaddr, acc, size)) [[unlikely]] {
+        // a PTE read outside memory, or that PMP denies S-mode, is an access fault of the access's type
+        if (!in_dram(h->p_sys, pte_addr, 8) || !pmp_ok(h, pte_addr, 8, MemAccess::Load, PRIV_S)) {
             rv64_sys_raise(h, access_cause, vaddr);
             return false;
         }
-        // compose physical page base (superpage low bits come from the vaddr)
-        uint64_t ppn = (pte >> 10) & ((1ull << 44) - 1);
-        if (level == 0) {
-            if (pte >> 63) { // a 64 KiB NAPOT page: the low four PPN bits come from the vaddr
-                ppn = (ppn & ~0xFull) | (vpn[0] & 0xF);
+        rv64_phys_read(h->p_sys, pte_addr, &pte, 8);
+        // Bits 63:54 are reserved but for a leaf's PBMT and N (pte_high_bits_ok()), and so are D, A and U in a
+        // non-leaf PTE
+        if (!(pte & PTE_V) || (!(pte & PTE_R) && (pte & PTE_W)) || ((pte >> 54) && !pte_high_bits_ok(c.envcfg, pte, lv)) ||
+            (!(pte & (PTE_R | PTE_X)) && (pte & (PTE_D | PTE_A | PTE_U)))) {
+            rv64_sys_raise(h, fault_cause, vaddr);
+            return false;
+        }
+        if (pte & (PTE_R | PTE_X)) { // leaf
+            uint64_t ppn = (pte >> 10) & ((1ull << 44) - 1);
+            if ((lv > 0) && (ppn & ((1ull << (9 * lv)) - 1))) { // misaligned superpage
+                rv64_sys_raise(h, fault_cause, vaddr);
+                return false;
             }
-            ppn_base = (ppn << 12);
-        } else if (level == 1) {
-            ppn_base = ((ppn >> 9) << 21) | (vpn[0] << 12);
-        } else {
-            ppn_base = ((ppn >> 18) << 30) | (vpn[1] << 21) | (vpn[0] << 12);
+            level = uint32_t(lv);
+            found = true;
+            break;
         }
-        pmp_allow = pmp_page_allow_su(h, ppn_base);
-        if ((ppn_base >= h->p_sys->dram_base) && (ppn_base + 4096 <= h->p_sys->dram_base + h->p_sys->dram_size) &&
-            !(pte & (3ull << 61))) {
-            l2->vpn = vpn_full;
-            l2->tag = l2tag;
-            l2->pa_page = ppn_base;
-            l2->pte = pte;
-            l2->pmp_allow = pmp_allow;
-        } else {
-            l2->tag = 0; // do not cache MMIO leaves, nor NC or IO pages
-            h->mmio_va_page = vaddr & ~0xFFFull; // a device access's fault reports it
-        }
+        a = (((pte >> 10) & ((1ull << 44) - 1)) << 12); // descend to next level
+    }
+    if (!found) { // ran out of levels
+        rv64_sys_raise(h, fault_cause, vaddr);
+        return false;
     }
 
+    // leaf permission (kind + U/S + SUM/MXR)
+    bool ok;
+    if (acc == MemAccess::Fetch) {
+        ok = pte & PTE_X;
+    } else if (acc == MemAccess::Store) {
+        ok = pte & PTE_W;
+    } else {
+        ok = c.hlvx ? (pte & PTE_X) : ((pte & PTE_R) || ((c.st & MSTATUS_MXR) && (pte & PTE_X)));
+    }
+    bool user_page = pte & PTE_U;
+    if ((eff_priv == PRIV_U) && !user_page) {
+        ok = false;
+    }
+    if ((eff_priv == PRIV_S) && user_page) {
+        if ((acc == MemAccess::Fetch) || !(c.st & MSTATUS_SUM)) {
+            ok = false;
+        }
+    }
+    if (!ok) {
+        rv64_sys_raise(h, fault_cause, vaddr);
+        return false;
+    }
+    // A clear, or D on a store: with the envcfg's ADUE the walk sets them (Svadu), else a page fault (Svade)
+    uint64_t newpte = pte | PTE_A | ((acc == MemAccess::Store) ? PTE_D : 0);
+    if (newpte != pte) {
+        if (!(c.envcfg & MENVCFG_ADUE)) {
+            rv64_sys_raise(h, fault_cause, vaddr);
+            return false;
+        }
+        if (!pmp_ok(h, pte_addr, 8, MemAccess::Store, PRIV_S)) {
+            rv64_sys_raise(h, access_cause, vaddr);
+            return false;
+        }
+        if (c.virt && !gstage(h, pte_gpa, MemAccess::Store, acc, vaddr, 2, &pte_addr, &gpte)) {
+            return false;
+        }
+        rv64_phys_write(h->p_sys, pte_addr, &newpte, 8);
+        if (h->p_sys->num_harts > 1) { // a PTE A/D write is a store too (cross-hart only)
+            clear_load_reservations_if_overlap(h->p_sys, h, pte_addr, 8);
+        }
+        pte = newpte;
+    }
+    if ((pte & (3ull << 61)) && pbmt_refuses(h, pte, vaddr, acc, size)) [[unlikely]] {
+        rv64_sys_raise(h, access_cause, vaddr);
+        return false;
+    }
+    // compose physical page base (superpage low bits come from the vaddr)
+    uint64_t ppn = (pte >> 10) & ((1ull << 44) - 1);
+    if (level == 0) {
+        if (pte >> 63) { // a 64 KiB NAPOT page: the low four PPN bits come from the vaddr
+            ppn = (ppn & ~0xFull) | (vpn[0] & 0xF);
+        }
+        *ppn_base = (ppn << 12);
+    } else if (level == 1) {
+        *ppn_base = ((ppn >> 9) << 21) | (vpn[0] << 12);
+    } else {
+        *ppn_base = ((ppn >> 18) << 30) | (vpn[1] << 21) | (vpn[0] << 12);
+    }
+    *pte_out = pte;
+    return true;
+}
+
+// The rest of a translation once the physical page is known: PMP, and the L1 TLB
+static inline __attribute__((always_inline)) bool translate_done(Rv64SysHartState *h, uint64_t vaddr, MemAccess acc,
+    uint32_t size, uint32_t eff_priv, uint64_t vpn_full, uint64_t ppn_base, uint32_t pmp_allow, uint64_t *paddr,
+    bool *page_ok) {
     *paddr = ppn_base | (vaddr & 0xFFF);
     *page_ok = pmp_allow & pmp_need(acc);
     if (!*page_ok && !pmp_ok(h, *paddr, size, acc, eff_priv)) {
-        rv64_sys_raise(h, access_cause, vaddr);
+        rv64_sys_raise(h, access_fault_cause(acc), vaddr);
         return false;
     }
     bool page_in_dram = (ppn_base >= h->p_sys->dram_base) &&
@@ -1356,6 +1443,103 @@ static __attribute__((noinline)) bool translate_slow(Rv64SysHartState *h, uint64
     return true;
 }
 
+// The L2 TLB keeps a translation of a page in DRAM that has no PBMT
+static void l2_fill(Rv64SysHartState *h, L2TlbEntry *l2, uint64_t tag, uint64_t vaddr, uint64_t vpn_full, uint64_t pte,
+    uint64_t ppn_base, uint32_t pmp_allow) {
+    if ((ppn_base >= h->p_sys->dram_base) && (ppn_base + 4096 <= h->p_sys->dram_base + h->p_sys->dram_size) &&
+        !(pte & (3ull << 61))) {
+        l2->vpn = vpn_full;
+        l2->tag = tag;
+        l2->pa_page = ppn_base;
+        l2->pte = pte;
+        l2->pmp_allow = pmp_allow;
+    } else {
+        l2->tag = 0; // do not cache MMIO leaves, nor NC or IO pages
+        h->mmio_va_page = vaddr & ~0xFFFull; // a device access's fault reports it
+    }
+}
+
+// H: a load's or store's translation in VS or VU (or M-mode's with MPRV and MPV): the guest's VS-stage, through
+// vsatp, then the G-stage (gstage()). The L2 TLB tags its entries apart and keeps the G-stage leaf's bits too.
+#define L2_TAG_VIRT (1ull << 62)
+static __attribute__((noinline)) bool translate_virt(Rv64SysHartState *h, uint64_t vaddr, MemAccess acc,
+    uint32_t size, uint32_t eff_priv, uint64_t *paddr, bool *page_ok) {
+    bool live = h->virt; // else M-mode's MPRV with MPV: the guest's registers are in alt[]
+    uint64_t vs_env = h->henvcfg & (h->menvcfg | ~(MENVCFG_PBMTE | MENVCFG_ADUE));
+    XlateCtx c = {live ? h->satp : h->alt[ALT_SATP],
+                  live ? h->mstatus : ((h->alt[ALT_STATUS] & MSTATUS_SUM) | ((h->alt[ALT_STATUS] | h->mstatus) & MSTATUS_MXR)),
+                  vs_env, true, h->hlv == 2};
+    bool vs_bare = !(c.atp >> SATP_MODE_SHIFT);
+    if ((acc != MemAccess::Fetch) && (h->pm_keep != ~0ull)) { // pointer masking (xlate_update())
+        vaddr = vs_bare ? (vaddr & h->pm_keep) : uint64_t(int64_t(vaddr << 7) >> 7);
+    }
+    uint64_t vpn_full = vaddr >> 12;
+    L2TlbEntry *l2 = &h->l2tlb[vpn_full & (L2TLB_N - 1)];
+    uint64_t l2tag = (c.atp & ((1ull << 60) - 1)) | TLB_VALID_BIT | L2_TAG_VIRT | (uint64_t(c.hlvx) << 61); // (HLVX: none)
+    uint64_t ppn_base;
+    uint32_t pmp_allow;
+    bool g_mxr = (live ? h->alt[ALT_STATUS] : h->mstatus) & MSTATUS_MXR;
+    if ((l2->tag == l2tag) && (l2->vpn == vpn_full) && pte_access_ok(c.st, l2->pte, acc, eff_priv) &&
+        gpte_ok(l2->gpte, acc, g_mxr)) {
+        ppn_base = l2->pa_page;
+        pmp_allow = l2->pmp_allow;
+    } else {
+        // a Bare VS-stage allows everything: its stand-in leaf passes pte_access_ok() at this privilege only
+        uint64_t pte = PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D | ((eff_priv == PRIV_U) ? PTE_U : 0);
+        uint64_t gpa = vaddr & ~0xFFFull, gpte;
+        if (!vs_bare && !walk(h, c, vaddr, acc, size, eff_priv, &pte, &gpa)) {
+            return false;
+        }
+        if (!gstage(h, gpa | (vaddr & 0xFFF), acc, acc, vaddr, 0, &ppn_base, &gpte)) {
+            return false;
+        }
+        // the VS-stage's PBMT, where it has one, overrides the G-stage's
+        if (!(pte & (3ull << 61)) && (gpte & (3ull << 61)) && pbmt_refuses(h, gpte, vaddr, acc, size)) [[unlikely]] {
+            rv64_sys_raise(h, access_fault_cause(acc), vaddr);
+            return false;
+        }
+        ppn_base &= ~0xFFFull;
+        pmp_allow = pmp_page_allow_su(h, ppn_base);
+        if (!c.hlvx) {
+            l2_fill(h, l2, l2tag, vaddr, vpn_full, pte | (gpte & (3ull << 61)), ppn_base, pmp_allow);
+            l2->gpte = uint32_t(gpte);
+        }
+    }
+    if (c.hlvx && !pmp_ok(h, ppn_base | (vaddr & 0xFFF), size, MemAccess::Fetch, eff_priv)) {
+        rv64_sys_raise(h, access_fault_cause(acc), vaddr); // HLVX's read needs PMP's execute permission too
+        return false;
+    }
+    return translate_done(h, vaddr, acc, size, eff_priv, vpn_full, ppn_base, pmp_allow, paddr, page_ok);
+}
+
+static __attribute__((noinline)) bool translate_slow(Rv64SysHartState *h, uint64_t vaddr, MemAccess acc,
+    uint32_t size, uint32_t eff_priv, uint64_t vpn_full, uint64_t *paddr, bool *page_ok) {
+    if (h->xlate_mode != SATP_MODE_SV39) [[unlikely]] {
+        return translate_virt(h, vaddr, acc, size, eff_priv, paddr, page_ok);
+    }
+    if ((acc != MemAccess::Fetch) && (h->pm_keep != ~0ull)) { // pointer masking (xlate_update())
+        vaddr = uint64_t(int64_t(vaddr << 7) >> 7);
+        vpn_full = vaddr >> 12;
+    }
+
+    L2TlbEntry *l2 = &h->l2tlb[vpn_full & (L2TLB_N - 1)];
+    uint64_t l2tag = l2_tlb_tag(h);
+    uint64_t ppn_base;
+    uint32_t pmp_allow;
+    if ((l2->tag == l2tag) && (l2->vpn == vpn_full) && pte_access_ok(h->mstatus, l2->pte, acc, eff_priv)) {
+        ppn_base = l2->pa_page;
+        pmp_allow = l2->pmp_allow;
+    } else {
+        uint64_t pte;
+        if (!walk(h, XlateCtx{h->satp, h->mstatus, h->menvcfg, false, false}, vaddr, acc, size, eff_priv, &pte, &ppn_base)) {
+            return false;
+        }
+        pmp_allow = pmp_page_allow_su(h, ppn_base);
+        l2_fill(h, l2, l2tag, vaddr, vpn_full, pte, ppn_base, pmp_allow);
+    }
+    return translate_done(h, vaddr, acc, size, eff_priv, vpn_full, ppn_base, pmp_allow, paddr, page_ok);
+}
+
 // Translate an access of size bytes (not crossing a page) and check it against PMP. *page_ok is set when PMP
 // allows the access's kind on the whole physical page, so it may be cached in an L1 TLB.
 static inline bool translate(Rv64SysHartState *h, uint64_t vaddr, MemAccess acc, uint32_t size, uint64_t *paddr,
@@ -1364,10 +1548,10 @@ static inline bool translate(Rv64SysHartState *h, uint64_t vaddr, MemAccess acc,
     if ((acc != MemAccess::Fetch) && (h->mstatus & MSTATUS_MPRV)) {
         eff_priv = (h->mstatus & MSTATUS_MPP) >> MSTATUS_MPP_SHIFT;
     }
-    uint32_t mode = (h->satp >> SATP_MODE_SHIFT) & 15;
+    uint32_t mode = h->xlate_mode;
     if ((eff_priv == PRIV_M) || (mode == SATP_MODE_BARE)) {
         if (acc != MemAccess::Fetch) {
-            vaddr &= h->pm_keep; // pointer masking (pm_update())
+            vaddr &= h->pm_keep; // pointer masking (xlate_update())
         }
         *paddr = vaddr;
         *page_ok = false; // only fetches cache a page here (the L1 ITLB)
@@ -1417,14 +1601,15 @@ uint64_t rv64_sys_pm_addr(const Rv64SysHartState *h, uint64_t vaddr) {
         return vaddr;
     }
     uint32_t eff_priv = (h->mstatus & MSTATUS_MPRV) ? uint32_t((h->mstatus & MSTATUS_MPP) >> MSTATUS_MPP_SHIFT) : h->priv;
-    bool xlate = (eff_priv != PRIV_M) && (((h->satp >> SATP_MODE_SHIFT) & 15) != SATP_MODE_BARE);
+    uint64_t atp = (h->xlate_mode != XLATE_VIRT) || h->virt ? h->satp : h->alt[ALT_SATP]; // satp, or vsatp
+    bool xlate = (eff_priv != PRIV_M) && ((atp >> SATP_MODE_SHIFT) != SATP_MODE_BARE);
     return xlate ? uint64_t(int64_t(vaddr << 7) >> 7) : (vaddr & h->pm_keep);
 }
 
 // The virtual address of a load or store that translate() just mapped to paddr outside DRAM
 static uint64_t mmio_vaddr(const Rv64SysHartState *h, uint64_t paddr) {
     uint32_t eff_priv = (h->mstatus & MSTATUS_MPRV) ? uint32_t((h->mstatus & MSTATUS_MPP) >> MSTATUS_MPP_SHIFT) : h->priv;
-    bool xlate = (eff_priv != PRIV_M) && (((h->satp >> SATP_MODE_SHIFT) & 15) != SATP_MODE_BARE);
+    bool xlate = (eff_priv != PRIV_M) && (h->xlate_mode != SATP_MODE_BARE);
     return xlate ? (h->mmio_va_page | (paddr & 0xFFF)) : paddr;
 }
 
@@ -1528,6 +1713,22 @@ bool rv64_sys_store(Rv64SysHartState *h, uint64_t vaddr, const void *src, uint32
     return true;
 }
 
+// A store's translation and PMP checks, without the store (a vector segment's fields all pass them before any is
+// written): false, with the fault raised, where rv64_sys_store would fault there
+bool rv64_sys_store_check(Rv64SysHartState *h, uint64_t vaddr, uint32_t size) {
+    while (size) {
+        uint32_t chunk = std::min(size, 0x1000 - (uint32_t(vaddr) & 0xFFF));
+        uint64_t paddr;
+        bool page_ok;
+        if (!translate(h, vaddr, MemAccess::Store, chunk, &paddr, &page_ok)) {
+            return false;
+        }
+        vaddr += chunk;
+        size -= chunk;
+    }
+    return true;
+}
+
 bool rv64_sys_atomic_dram(Rv64SysHartState *h, uint64_t vaddr, uint32_t size, bool is_load, uint64_t *paddr) {
     bool page_ok;
     h->access_atomic = true;
@@ -1556,15 +1757,17 @@ void rv64_sys_atomic_misaligned(Rv64SysHartState *h, uint64_t vaddr, uint32_t si
 }
 
 // CBO.INVAL, CBO.CLEAN, CBO.FLUSH (Zicbom) and CBO.ZERO (Zicboz) on the 64-byte cache block holding vaddr. Below
-// M-mode, menvcfg's field for the operation (CBIE, CBCFE, CBZE) enables it, and in U-mode also senvcfg's; CBIE 1
-// (INVAL performs a flush) and 3 act alike, as there are no caches. CLEAN, FLUSH and INVAL check their access as a
+// M-mode, menvcfg's field for the operation (CBIE, CBCFE, CBZE) enables it, in VS and VU also henvcfg's (else a
+// virtual-instruction exception), and in U and VU also senvcfg's; CBIE 1 (INVAL performs a flush) and 3 act alike,
+// as there are no caches. CLEAN, FLUSH and INVAL check their access as a
 // load and change nothing; ZERO stores zeros. A fault is a store fault at vaddr; the block must be main memory.
 void rv64_sys_cbo(Rv64SysHartState *h, uint32_t inst, uint64_t vaddr) {
     uint32_t op = inst >> 20; // 0 INVAL, 1 CLEAN, 2 FLUSH, 4 ZERO
     vaddr = rv64_sys_pm_addr(h, vaddr);
     uint64_t enable = (op == 0) ? (3ull << 4) : (op == 4) ? (1ull << 7) : (1ull << 6);
-    if ((h->priv != PRIV_M) && (!(h->menvcfg & enable) || ((h->priv == PRIV_U) && !(h->senvcfg & enable)))) {
-        return rv64_sys_raise(h, EXC_ILLEGAL_INST, inst);
+    if ((h->priv != PRIV_M) && (!(h->menvcfg & enable) || ((h->priv == PRIV_U) && !(h->senvcfg & enable)) ||
+                                (h->virt && !(h->henvcfg & enable)))) {
+        return rv64_sys_raise(h, ((h->menvcfg & enable) && h->virt) ? EXC_VIRTUAL_INST : EXC_ILLEGAL_INST, inst);
     }
     MemAccess acc = (op == 4) ? MemAccess::Store : MemAccess::Load;
     uint64_t paddr;
@@ -1601,9 +1804,10 @@ void rv64_sys_sfence(Rv64SysHartState *h, uint64_t vaddr, uint64_t asid) {
     tlb_flush(h);
 }
 
-// The mip bits a timer drives: MTIP, and STIP while menvcfg.STCE is set (Sstc)
+// The mip bits a timer drives: MTIP, and STIP while menvcfg.STCE is set (Sstc), and VSTIP (OR hvip's) while henvcfg's
+// is too: time + htimedelta >= vstimecmp
 static inline uint64_t timer_ip(const Rv64SysHartState *h) {
-    return MIP_MTIP | ((h->menvcfg & MENVCFG_STCE) ? MIP_STIP : 0);
+    return MIP_MTIP | ((h->menvcfg & MENVCFG_STCE) ? (MIP_STIP | ((h->henvcfg & MENVCFG_STCE) ? MIP_VSTIP : 0)) : 0);
 }
 
 // stimecmp below M-mode needs menvcfg.STCE and mcounteren.TM (U-mode's access already fails its privilege check)
@@ -1630,6 +1834,14 @@ static bool seed_ok(const Rv64SysHartState *h) {
     return (h->priv == PRIV_M) || (h->mseccfg & ((h->priv == PRIV_S) ? MSECCFG_SSEED : MSECCFG_USEED));
 }
 
+// Smstateen: mstateen0's SE0 (sstateen0), ENVCFG (senvcfg), SRMCFG (srmcfg) and C (custom state: ttsim has none) are
+// writable, and of mstateen1-3 only SE0, as in Ascalon (its other bits control state ttsim doesn't have: read-only
+// zero); sstateen0's C reads as zero while mstateen0's is clear. Below M-mode, a CSR whose bit is clear is illegal
+static constexpr uint64_t STATEEN_SE0 = 1ull << 63, STATEEN_ENVCFG = 1ull << 62, STATEEN_SRMCFG = 1ull << 55;
+static inline bool stateen_ok(const Rv64SysHartState *h, uint32_t n, uint64_t bit) {
+    return (h->priv == PRIV_M) || (h->mstateen[n] & bit);
+}
+
 // A seed read: ES16 with 16 bits from a fixed sequence per hart (splitmix64), so runs are reproducible
 static uint64_t seed_read(Rv64SysHartState *h) {
     uint64_t z = (uint64_t(h->hart_id) << 48) + (++h->seed_count * 0x9E3779B97F4A7C15ull);
@@ -1649,14 +1861,111 @@ static uint64_t envcfg_legalize(uint64_t old, uint64_t val) {
 }
 
 // Pointer masking with PMLEN 7 (PMM 2), for loads, stores, AMOs and CBOs, not fetches: the effective privilege's
-// field (mseccfg's for M, menvcfg's for S, senvcfg's for U; none below M while mstatus.MXR is set) has a physical
-// address's bits 63:57 cleared and a virtual one's copy bit 56. Called whenever the privilege, mstatus or a field
-// changes.
-static void pm_update(Rv64SysHartState *h) {
+// field (mseccfg's for M, menvcfg's for HS or S, henvcfg's for VS, senvcfg's for U and VU; cfg: HLV's or HSV's as VU
+// from U-mode, hstatus.HUPMM) has a physical address's bits 63:57 cleared and a virtual one's copy bit 56. None below M
+// while HS-mode's MXR is set, nor in VS or VU (or for HLV and HSV) while the guest's is.
+static uint64_t pm_keep(const Rv64SysHartState *h, uint32_t eff_priv, bool virt, uint64_t cfg) {
+    uint64_t hs_st = h->virt ? h->alt[ALT_STATUS] : h->mstatus, vs_st = h->virt ? h->vs_own : h->alt[ALT_STATUS];
+    bool off = (eff_priv != PRIV_M) && ((hs_st | (virt ? vs_st : 0)) & MSTATUS_MXR);
+    return ((cfg & ENVCFG_PMM) && !off) ? (1ull << 57) - 1 : ~0ull;
+}
+
+// How loads and stores are translated now: pointer masking (pm_keep()), and in VS or VU, or in M-mode with MPRV and
+// MPV, two stages (XLATE_VIRT). Called whenever the privilege, V, mstatus, satp or a field changes.
+static void xlate_update(Rv64SysHartState *h) {
     uint32_t eff_priv = (h->mstatus & MSTATUS_MPRV) ? uint32_t((h->mstatus & MSTATUS_MPP) >> MSTATUS_MPP_SHIFT) : h->priv;
-    uint64_t cfg = (eff_priv == PRIV_M) ? h->mseccfg : (h->mstatus & MSTATUS_MXR) ? 0 :
-                   (eff_priv == PRIV_S) ? h->menvcfg : h->senvcfg;
-    h->pm_keep = (cfg & ENVCFG_PMM) ? (1ull << 57) - 1 : ~0ull;
+    bool virt = h->virt || ((eff_priv != PRIV_M) && (h->mstatus & MSTATUS_MPRV) && (h->mstatus & MSTATUS_MPV));
+    uint64_t cfg = (eff_priv == PRIV_M) ? h->mseccfg : (eff_priv == PRIV_S) ? (virt ? h->henvcfg : h->menvcfg) : h->senvcfg;
+    h->pm_keep = pm_keep(h, eff_priv, virt, cfg);
+    h->xlate_mode = virt ? XLATE_VIRT : uint32_t(h->satp >> SATP_MODE_SHIFT);
+}
+
+// The guest's world for the access: its privilege (hstatus.SPVP), no MPRV, two-stage translation, and pointer
+// masking by hstatus.HUPMM when executed in U-mode, else by henvcfg's (VS) or senvcfg's (VU) PMM. The access fills no
+// L1 TLB entry (they are flushed after), and its fault is raised once the hart is back in its own world.
+bool rv64_sys_hlsv(Rv64SysHartState *h, uint64_t vaddr, void *data, uint32_t size, bool store, uint32_t hlv) {
+    uint32_t priv = h->priv, mode = h->xlate_mode;
+    uint64_t st = h->mstatus, keep = h->pm_keep;
+    uint32_t vpriv = (h->hstatus & HSTATUS_SPVP) ? PRIV_S : PRIV_U;
+    uint64_t cfg = (vpriv == PRIV_S) ? h->henvcfg : (priv == PRIV_U) ? (h->hstatus >> 16) : h->senvcfg;
+    h->pm_keep = (hlv == 2) ? ~0ull : pm_keep(h, vpriv, true, cfg); // none for HLVX
+    h->priv = vpriv;
+    h->mstatus &= ~MSTATUS_MPRV;
+    h->xlate_mode = XLATE_VIRT;
+    h->hlv = uint8_t(hlv);
+    h->faults_quiet = true;
+    bool ok = store ? rv64_sys_store(h, vaddr, data, size) : rv64_sys_load(h, vaddr, data, size);
+    h->faults_quiet = h->faulted = false;
+    h->priv = priv;
+    h->mstatus = st;
+    h->xlate_mode = mode;
+    h->pm_keep = keep;
+    tlb_flush_l1(h);
+    if (!ok) {
+        rv64_sys_raise(h, h->quiet_cause, h->quiet_tval);
+    }
+    h->hlv = 0;
+    return ok;
+}
+
+// H. Entering or leaving V, the live S-level registers and alt[] trade places (WORLD_STATUS: mstatus's fields that
+// are sstatus's in each world). While V is set, an FS or VS that mstatus has as Dirty makes both worlds' Dirty
+// (vs_fold), and goes back to Initial so that the next change is seen too.
+static constexpr uint64_t WORLD_STATUS = MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_VS | MSTATUS_FS |
+                                         MSTATUS_SUM | MSTATUS_MXR;
+static constexpr uint64_t VS_OWN = MSTATUS_VS | MSTATUS_FS | MSTATUS_MXR;
+static uint64_t Rv64SysHartState::*const ALT_REGS[ALT_N] = {nullptr, &Rv64SysHartState::stvec,
+    &Rv64SysHartState::sscratch, &Rv64SysHartState::sepc, &Rv64SysHartState::scause, &Rv64SysHartState::stval,
+    &Rv64SysHartState::satp};
+
+static void vs_fold(Rv64SysHartState *h) {
+    for (uint64_t f: {MSTATUS_FS, MSTATUS_VS}) {
+        if ((h->mstatus & f) == f) {
+            h->alt[ALT_STATUS] |= f;
+            h->vs_own |= f;
+            h->mstatus = (h->mstatus & ~f) | (f & (f >> 1));
+        }
+    }
+}
+
+// The status fields that apply while V is set, from vsstatus's (own) and HS-mode's (hs)
+static uint64_t vs_live_status(uint64_t own, uint64_t hs) {
+    uint64_t st = (own & WORLD_STATUS & ~VS_OWN) | ((own | hs) & MSTATUS_MXR);
+    for (uint64_t f: {MSTATUS_FS, MSTATUS_VS}) {
+        st |= ((own & f) && (hs & f)) ? (f & (f >> 1)) : 0;
+    }
+    return st;
+}
+
+// vsstatus as read through sstatus while V is set (UXL 64-bit, SD from its own FS and VS)
+static uint64_t vs_sstatus(Rv64SysHartState *h) {
+    vs_fold(h);
+    uint64_t st = (h->mstatus & WORLD_STATUS & ~VS_OWN) | h->vs_own | MSTATUS_UXL;
+    rv64_normalize_mstatus(&st);
+    return st;
+}
+
+static void virt_switch(Rv64SysHartState *h, bool on) {
+    if (!on) {
+        vs_fold(h);
+    }
+    uint64_t live = h->mstatus & WORLD_STATUS;
+    uint64_t other = h->alt[ALT_STATUS];
+    if (on) {
+        h->vs_own = other & VS_OWN;
+        h->alt[ALT_STATUS] = live;
+        live = vs_live_status(other, live);
+    } else {
+        h->alt[ALT_STATUS] = (live & ~VS_OWN) | h->vs_own;
+        live = other;
+    }
+    h->mstatus = (h->mstatus & ~WORLD_STATUS) | live;
+    rv64_normalize_mstatus(&h->mstatus);
+    for (uint32_t i = 1; i < ALT_N; i++) {
+        std::swap(h->*ALT_REGS[i], h->alt[i]);
+    }
+    h->virt = on;
+    tlb_flush_l1(h);
 }
 
 // Counters count lazily: each is folded (hpm_fold) before anything that changes what it counts, and re-snapshotted
@@ -1665,8 +1974,8 @@ static void pm_update(Rv64SysHartState *h) {
 // instructions count those that retire or trap as ECALL and EBREAK do; any other event counts nothing.
 #define HPM_EV_CYCLES 0x30000000ull
 #define HPM_EV_INSTS 0x34000001ull
-#define HPM_EV_MASK 0xF0FFFFFFFFFFFFFFull // bits 57:56 are reserved, 59:58 (VSINH, VUINH) need H
-#define HPM_OF (1ull << 63) // Sscofpmf: overflowed; bits 62:60 stop the counter in M, S, U (MINH, SINH, UINH)
+#define HPM_EV_MASK 0xFCFFFFFFFFFFFFFFull // bits 57:56 are reserved
+#define HPM_OF (1ull << 63) // Sscofpmf: overflowed; bits 62:58 stop the counter in M, S, U, VS, VU (MINH ... VUINH)
 enum : uint8_t { HPM_OFF, HPM_CYCLES, HPM_INSTS, HPM_INSTRET };
 
 static inline uint64_t hpm_count(const Rv64SysHartState *h, uint32_t kind) {
@@ -1695,7 +2004,7 @@ static void hpm_fold(Rv64SysHartState *h, uint64_t inc) {
 }
 
 // Also schedules the next overflow check: a counter reaches 2^64 no sooner than one count per instruction allows
-static void hpm_update(Rv64SysHartState *h, uint64_t inc) {
+static void hxlate_update(Rv64SysHartState *h, uint64_t inc) {
     h->hpm_ovf_at = h->hpm_wake_at = UINT64_MAX;
     h->hpm_filt = 0;
     for (uint32_t i = 0; i < HPM_N; i++) {
@@ -1705,9 +2014,9 @@ static void hpm_update(Rv64SysHartState *h, uint64_t inc) {
         if ((h->mcountinhibit >> i) & 1) {
             kind = HPM_OFF;
         }
-        if (kind && (h->mhpmevent[i] & (7ull << 60))) { // a privilege filter: folded at every privilege change
+        if (kind && (h->mhpmevent[i] & (31ull << 58))) { // a privilege filter: folded at every privilege change
             h->hpm_filt |= 1u << i;
-            uint32_t inh = (h->priv == PRIV_M) ? 62 : (h->priv == PRIV_S) ? 61 : 60;
+            uint32_t inh = (h->priv == PRIV_M) ? 62 : (h->priv == PRIV_S) ? (h->virt ? 59 : 61) : (h->virt ? 58 : 60);
             if ((h->mhpmevent[i] >> inh) & 1) {
                 kind = HPM_OFF;
             }
@@ -1728,8 +2037,50 @@ static void hpm_update(Rv64SysHartState *h, uint64_t inc) {
 static void hpm_overflow(Rv64SysHartState *h) {
     if (h->p_sys->visible_icount >= h->hpm_ovf_at) {
         hpm_fold(h, 0);
-        hpm_update(h, 0);
+        hxlate_update(h, 0);
     }
+}
+
+// A CSR access from a mode below the CSR's level, or from VS or VU: 0 if it may go on, else its exception. HS-mode
+// reaches the hypervisor's CSRs (level 2). From VS or VU, an access HS-mode could make (mstatus.TVM aside) of a CSR
+// above the mode's level is a virtual-instruction exception, as are counters that hcounteren (or in VU scounteren)
+// disables, satp under hstatus.VTVM, srmcfg, and the state hstateen0-3 disable.
+uint64_t rv64_sys_csr_denied(Rv64SysHartState *h, uint32_t csr, bool write) {
+    uint32_t lvl = (csr >> 8) & 3;
+    if (!h->virt) {
+        return ((lvl == 2) && (h->priv == PRIV_S)) ? 0 : EXC_ILLEGAL_INST;
+    }
+    if ((lvl == 3) || (write && ((csr >> 10) == 3))) {
+        return EXC_ILLEGAL_INST;
+    }
+    if (lvl > 0) {
+        uint32_t priv = h->priv;
+        uint64_t st = h->mstatus;
+        bool ok;
+        h->virt = false;
+        h->priv = PRIV_S;
+        h->mstatus &= ~MSTATUS_TVM;
+        rv64_sys_read_csr(h, csr, &ok);
+        h->virt = true;
+        h->priv = priv;
+        h->mstatus = st;
+        if (!ok) {
+            return EXC_ILLEGAL_INST;
+        }
+        if (lvl > priv) {
+            return EXC_VIRTUAL_INST;
+        }
+    }
+    if ((csr >= CSR_CYCLE) && (csr <= CSR_CYCLE + 31)) {
+        uint32_t bit = 1u << (csr - CSR_CYCLE);
+        return !(h->mcounteren & bit) ? EXC_ILLEGAL_INST :
+               (!(h->hcounteren & bit) || ((h->priv == PRIV_U) && !(h->scounteren & bit))) ? EXC_VIRTUAL_INST : 0;
+    }
+    bool off = ((csr == CSR_SATP) && (h->hstatus & HSTATUS_VTVM)) || (csr == CSR_SRMCFG) ||
+               ((csr == CSR_STIMECMP) && !((h->hcounteren & 2) && (h->henvcfg & MENVCFG_STCE))) ||
+               ((csr >= CSR_SSTATEEN0) && (csr <= CSR_SSTATEEN0 + 3) && !(h->hstateen[csr & 3] & STATEEN_SE0)) ||
+               ((csr == CSR_SENVCFG) && !(h->hstateen[0] & STATEEN_ENVCFG));
+    return off ? EXC_VIRTUAL_INST : 0;
 }
 
 uint64_t rv64_sys_read_csr(Rv64SysHartState *h, uint32_t csr, bool *ok) {
@@ -1752,40 +2103,96 @@ uint64_t rv64_sys_read_csr(Rv64SysHartState *h, uint32_t csr, bool *ok) {
         case CSR_MCOUNTINHIBIT: return h->mcountinhibit;
         case CSR_MENVCFG: return h->menvcfg;
         case CSR_MSECCFG: return h->mseccfg;
+        case CSR_MSTATEEN0 ... CSR_MSTATEEN0 + 3: return h->mstateen[csr & 3];
+        case CSR_SSTATEEN0 ... CSR_SSTATEEN0 + 3:
+            *ok = stateen_ok(h, csr & 3, STATEEN_SE0);
+            return (csr == CSR_SSTATEEN0) ? (h->sstateen0 & h->mstateen[0] & (h->virt ? h->hstateen[0] : ~0ull)) : 0;
         case CSR_SEED:
             *ok = seed_ok(h);
             return *ok ? seed_read(h) : 0;
         case CSR_MHARTID: return h->hart_id;
         case CSR_MVENDORID: case CSR_MARCHID: case CSR_MIMPID: case CSR_MCONFIGPTR: return 0;
-        case CSR_SSTATUS: return get_sstatus(h);
-        case CSR_SIE: return h->mie & h->mideleg;
+        case CSR_SSTATUS: return h->virt ? vs_sstatus(h) : get_sstatus(h);
+        case CSR_SIE: return h->virt ? ((h->mie & h->hideleg) >> 1) : (h->mie & h->mideleg & ~MIP_VS);
         case CSR_SIP:
             if (h->menvcfg & MENVCFG_STCE) {
                 clint_refresh_irq(h); // STIP follows time >= stimecmp
             }
-            return h->mip & h->mideleg;
+            return h->virt ? ((h->mip & h->hideleg) >> 1) : (h->mip & h->mideleg & ~MIP_VS);
         case CSR_STIMECMP:
             *ok = stimecmp_ok(h);
-            return h->stimecmp;
+            return h->virt ? h->vstimecmp : h->stimecmp;
+        case CSR_VSTIMECMP:
+            *ok = stimecmp_ok(h);
+            return h->vstimecmp;
         case CSR_STVEC: return h->stvec;
         case CSR_SSCRATCH: return h->sscratch;
         case CSR_SEPC: return h->sepc;
         case CSR_SCAUSE: return h->scause;
         case CSR_STVAL: return h->stval;
         case CSR_SATP: return h->satp;
-        case CSR_SRMCFG: return h->srmcfg;
+        case CSR_SRMCFG:
+            *ok = stateen_ok(h, 0, STATEEN_SRMCFG);
+            return h->srmcfg;
         case CSR_SCOUNTEREN: return h->scounteren;
-        case CSR_SENVCFG: return h->senvcfg;
-        case CSR_TIME: return mtime_now(h->p_sys);
+        case CSR_SENVCFG:
+            *ok = stateen_ok(h, 0, STATEEN_ENVCFG);
+            return h->senvcfg;
+        case CSR_TIME: return mtime_now(h->p_sys) + (h->virt ? h->htimedelta : 0);
         case CSR_CYCLE: case CSR_MCYCLE: return hpm_read(h, 0);
         case CSR_INSTRET: case CSR_MINSTRET: return hpm_read(h, 2);
-        case CSR_SCOUNTOVF: { // the event counters' OF bits; below M-mode, those mcounteren lets it read
+        case CSR_SCOUNTOVF: { // the event counters' OF bits; below M-mode, those mcounteren (and in VS hcounteren) let it read
             uint64_t v = 0;
             for (uint32_t i = 3; i < HPM_N; i++) {
                 v |= (h->mhpmevent[i] >> 63) << i;
             }
-            return (h->priv == PRIV_M) ? v : (v & h->mcounteren);
+            return (h->priv == PRIV_M) ? v : (v & h->mcounteren & (h->virt ? h->hcounteren : ~0ull));
         }
+        case CSR_VSTART: case CSR_VXSAT: case CSR_VXRM: case CSR_VCSR: case CSR_VL: case CSR_VTYPE: case CSR_VLENB:
+            *ok = (h->mstatus & MSTATUS_VS) != 0; // V's CSRs, while mstatus.VS isn't Off
+            return (csr == CSR_VSTART) ? h->vstart : (csr == CSR_VXSAT) ? h->vxsat : (csr == CSR_VXRM) ? h->vxrm :
+                   (csr == CSR_VCSR) ? ((h->vxrm << 1) | h->vxsat) : (csr == CSR_VL) ? h->vl :
+                   (csr == CSR_VTYPE) ? h->vtype : VLENB;
+        // H: the hypervisor's CSRs and the guest's (vs*), reached only while V is clear
+        case CSR_HSTATUS: return h->hstatus | HSTATUS_VSXL;
+        case CSR_HEDELEG: return h->hedeleg;
+        case CSR_HIDELEG: return h->hideleg;
+        case CSR_HIE: return h->mie & MIP_VS;
+        case CSR_HIP:
+            clint_refresh_irq(h); // VSTIP follows time + htimedelta >= vstimecmp
+            return h->mip & MIP_VS;
+        case CSR_HVIP: return h->hvip | (h->mip & MIP_VSSIP);
+        case CSR_HGEIE: case CSR_HGEIP: return 0; // no guest external interrupt files (GEILEN 0)
+        case CSR_HCOUNTEREN: return h->hcounteren;
+        case CSR_HTIMEDELTA: return h->htimedelta;
+        case CSR_HTVAL: return h->htval;
+        case CSR_HTINST: return h->htinst;
+        case CSR_HGATP:
+            *ok = (h->priv == PRIV_M) || !(h->mstatus & MSTATUS_TVM);
+            return h->hgatp;
+        case CSR_HENVCFG: // PBMTE, ADUE and STCE read zero while menvcfg's are clear
+            *ok = stateen_ok(h, 0, STATEEN_ENVCFG);
+            return h->henvcfg & (h->menvcfg | ~(MENVCFG_PBMTE | MENVCFG_ADUE | MENVCFG_STCE));
+        case CSR_HSTATEEN0 ... CSR_HSTATEEN0 + 3:
+            *ok = stateen_ok(h, csr & 3, STATEEN_SE0);
+            return h->hstateen[csr & 3] & h->mstateen[csr & 3];
+        case CSR_MTVAL2: return h->mtval2;
+        case CSR_MTINST: return h->mtinst;
+        case CSR_VSSTATUS: {
+            uint64_t st = h->alt[ALT_STATUS] | MSTATUS_UXL;
+            rv64_normalize_mstatus(&st);
+            return st;
+        }
+        case CSR_VSIE: return (h->mie & h->hideleg) >> 1;
+        case CSR_VSIP:
+            clint_refresh_irq(h);
+            return (h->mip & h->hideleg) >> 1;
+        case CSR_VSTVEC: return h->alt[ALT_STVEC];
+        case CSR_VSSCRATCH: return h->alt[ALT_SSCRATCH];
+        case CSR_VSEPC: return h->alt[ALT_SEPC];
+        case CSR_VSCAUSE: return h->alt[ALT_SCAUSE];
+        case CSR_VSTVAL: return h->alt[ALT_STVAL];
+        case CSR_VSATP: return h->alt[ALT_SATP];
         case CSR_FFLAGS: return h->fcsr & 0x1F;
         case CSR_FRM: return (h->fcsr >> 5) & 7;
         case CSR_FCSR: return h->fcsr & 0xFF;
@@ -1827,17 +2234,18 @@ void rv64_sys_write_csr(Rv64SysHartState *h, uint32_t csr, uint64_t val, bool *o
     *ok = true;
     if (h->p_sys->visible_icount + 1 >= h->hpm_ovf_at) { // counted before its write: an overflow it causes comes first
         hpm_fold(h, 1);
-        hpm_update(h, 1);
+        hxlate_update(h, 1);
     }
     switch (csr) {
         case CSR_MSTATUS: case CSR_SSTATUS: case CSR_MIE: case CSR_SIE:
-        case CSR_MIP: case CSR_SIP: case CSR_MIDELEG:
+        case CSR_MIP: case CSR_SIP: case CSR_MIDELEG: case CSR_HIDELEG: case CSR_HIE: case CSR_HIP: case CSR_HVIP:
+        case CSR_VSIE: case CSR_VSIP: case CSR_HSTATUS:
             h->steps_left = 0; // can make an already-pending interrupt deliverable
             break;
     }
     switch (csr) {
         case CSR_MSTATUS: {
-            TTSIM_VERIFY((val & 0x7FFFFFF0FF818655ull) == 0, NonContractualBehavior,
+            TTSIM_VERIFY((val & 0x7FFFFF30FF818055ull) == 0, NonContractualBehavior,
                 "mstatus write sets reserved (WPRI/hardwired) bits: 0x%llx", val);
             uint64_t m = (val & ~(MSTATUS_UXL | MSTATUS_SXL)) | MSTATUS_UXL | MSTATUS_SXL;
             if (((m & MSTATUS_MPP) >> MSTATUS_MPP_SHIFT) == 2) {
@@ -1847,18 +2255,18 @@ void rv64_sys_write_csr(Rv64SysHartState *h, uint32_t csr, uint64_t val, bool *o
             rv64_normalize_mstatus(&h->mstatus);
             irq_recompute_deliverable(h);
             tlb_flush_l1(h);
-            pm_update(h);
+            xlate_update(h);
             break;
         }
-        case CSR_MEDELEG: // causes 0-9 and the page faults (12, 13, 15), as Ascalon (whose H adds 10 and 20-23)
-            h->medeleg = val & 0xB3FF;
+        case CSR_MEDELEG: // causes 0-10, the page faults (12, 13, 15) and H's 20-23, as Ascalon
+            h->medeleg = val & 0xF0B7FF;
             break;
-        case CSR_MIDELEG:
-            h->mideleg = val & (MIP_SSIP | MIP_STIP | MIP_SEIP | MIP_LCOFIP);
+        case CSR_MIDELEG: // the VS-level interrupts are read-only one
+            h->mideleg = (val & (MIP_SSIP | MIP_STIP | MIP_SEIP | MIP_LCOFIP)) | MIP_VS;
             irq_recompute_deliverable(h);
             break;
         case CSR_MIE:
-            h->mie = val & (MIP_SSIP | MIP_MSIP | MIP_STIP | MIP_MTIP | MIP_SEIP | MIP_MEIP | MIP_LCOFIP);
+            h->mie = val & (MIP_SSIP | MIP_MSIP | MIP_STIP | MIP_MTIP | MIP_SEIP | MIP_MEIP | MIP_LCOFIP | MIP_VS);
             irq_recompute_deliverable(h);
             break;
         case CSR_MIP:
@@ -1873,10 +2281,10 @@ void rv64_sys_write_csr(Rv64SysHartState *h, uint32_t csr, uint64_t val, bool *o
         case CSR_MCOUNTINHIBIT:
             hpm_fold(h, 1);
             h->mcountinhibit = val & 0xFFFFFFFD;
-            hpm_update(h, 1);
+            hxlate_update(h, 1);
             break;
         case CSR_MENVCFG:
-            TTSIM_VERIFY(!(val & ~(ENVCFG_MASK | MENVCFG_STCE | MENVCFG_PBMTE)), NonContractualBehavior,
+            TTSIM_VERIFY(!(val & ~(ENVCFG_MASK | MENVCFG_STCE | MENVCFG_PBMTE | MENVCFG_ADUE)), NonContractualBehavior,
                 "menvcfg write sets reserved/unimplemented bits: 0x%llx", val);
             if ((val ^ h->menvcfg) & MENVCFG_PBMTE) {
                 tlb_flush(h); // no cached translation may outlive a change of what its PTE means
@@ -1884,34 +2292,56 @@ void rv64_sys_write_csr(Rv64SysHartState *h, uint32_t csr, uint64_t val, bool *o
             clint_refresh_irq(h); // when STCE is cleared, STIP keeps the value it had
             h->menvcfg = envcfg_legalize(h->menvcfg, val);
             clint_refresh_irq(h);
-            pm_update(h);
+            xlate_update(h);
             break;
         case CSR_SENVCFG:
+            if (!(*ok = stateen_ok(h, 0, STATEEN_ENVCFG))) {
+                break;
+            }
             TTSIM_VERIFY(!(val & ~ENVCFG_MASK), NonContractualBehavior,
                 "senvcfg write sets reserved/unimplemented bits: 0x%llx", val);
             h->senvcfg = envcfg_legalize(h->senvcfg, val);
-            pm_update(h);
+            xlate_update(h);
             break;
         case CSR_MSECCFG:
             TTSIM_VERIFY(!(val & ~(ENVCFG_PMM | MSECCFG_SSEED | MSECCFG_USEED)), NonContractualBehavior,
                 "mseccfg write sets bits other than PMM, SSEED and USEED: 0x%llx", val);
             h->mseccfg = envcfg_legalize(h->mseccfg, val);
-            pm_update(h);
+            xlate_update(h);
+            break;
+        case CSR_MSTATEEN0: h->mstateen[0] = val & (STATEEN_SE0 | STATEEN_ENVCFG | STATEEN_SRMCFG | 1); break;
+        case CSR_MSTATEEN0 + 1 ... CSR_MSTATEEN0 + 3: h->mstateen[csr & 3] = val & STATEEN_SE0; break;
+        case CSR_SSTATEEN0 ... CSR_SSTATEEN0 + 3:
+            *ok = stateen_ok(h, csr & 3, STATEEN_SE0);
+            if (*ok && (csr == CSR_SSTATEEN0) && (h->mstateen[0] & 1) && (!h->virt || (h->hstateen[0] & 1))) {
+                h->sstateen0 = val & 1;
+            }
             break;
         case CSR_SSTATUS: { // XS, UXL and SD read through sstatus but aren't writable
             const uint64_t w = SSTATUS_MASK & ~(MSTATUS_XS | MSTATUS_UXL | MSTATUS_SD);
+            if (h->virt) { // vsstatus: its own FS, VS and MXR, and what applies of them
+                vs_fold(h);
+                h->vs_own = val & VS_OWN;
+                val = vs_live_status(val, h->alt[ALT_STATUS]);
+            }
             h->mstatus = (h->mstatus & ~w) | (val & w);
             rv64_normalize_mstatus(&h->mstatus);
             irq_recompute_deliverable(h);
             tlb_flush_l1(h);
-            pm_update(h);
+            xlate_update(h);
             break;
         }
         case CSR_SIE:
-            h->mie = (h->mie & ~h->mideleg) | (val & h->mideleg);
+            if (h->virt) {
+                return rv64_sys_write_csr(h, CSR_VSIE, val, ok);
+            }
+            h->mie = (h->mie & ~(h->mideleg & ~MIP_VS)) | (val & h->mideleg & ~MIP_VS);
             irq_recompute_deliverable(h);
             break;
         case CSR_SIP:
+            if (h->virt) {
+                return rv64_sys_write_csr(h, CSR_VSIP, val, ok);
+            }
             h->mip = (h->mip & ~(h->mideleg & (MIP_SSIP | MIP_LCOFIP))) | (val & h->mideleg & (MIP_SSIP | MIP_LCOFIP));
             irq_recompute_deliverable(h);
             break;
@@ -1926,24 +2356,130 @@ void rv64_sys_write_csr(Rv64SysHartState *h, uint32_t csr, uint64_t val, bool *o
                 "satp write sets reserved mode: %d", mode);
             h->satp = val;
             tlb_flush(h);
+            xlate_update(h);
             break;
         }
         case CSR_SCOUNTEREN: h->scounteren = val & 0xFFFFFFFF; break; // WARL, as mcounteren
         case CSR_SEED: *ok = seed_ok(h); break; // the value written is ignored
         case CSR_SRMCFG: // RCID (11:0) and MCID (27:16): as in Ascalon, RCID has 4 bits and MCID none, and a field
             // keeps its value when written one it can't hold
+            if (!(*ok = stateen_ok(h, 0, STATEEN_SRMCFG))) {
+                break;
+            }
             TTSIM_VERIFY((val & ~0x0FFF0FFFull) == 0, NonContractualBehavior,
                 "srmcfg write sets reserved bits: 0x%llx", val);
             h->srmcfg = ((val & 0xFFF) < 16) ? (val & 0xF) : h->srmcfg;
             break;
-        case CSR_STIMECMP:
+        case CSR_STIMECMP: case CSR_VSTIMECMP: // (stimecmp in VS is vstimecmp)
             if (!stimecmp_ok(h)) {
                 *ok = false;
                 break;
             }
-            h->stimecmp = val;
+            ((h->virt || (csr == CSR_VSTIMECMP)) ? h->vstimecmp : h->stimecmp) = val;
             clint_refresh_irq(h);
             break;
+        case CSR_VSTART: case CSR_VXSAT: case CSR_VXRM: case CSR_VCSR: // vstart holds 8 bits, enough for VLMAX - 1
+            if (!(*ok = (h->mstatus & MSTATUS_VS) != 0)) {
+                break;
+            }
+            h->vstart = (csr == CSR_VSTART) ? (val & 0xFF) : h->vstart;
+            h->vxsat = (csr == CSR_VXSAT) ? (val & 1) : (csr == CSR_VCSR) ? (val & 1) : h->vxsat;
+            h->vxrm = (csr == CSR_VXRM) ? (val & 3) : (csr == CSR_VCSR) ? ((val >> 1) & 3) : h->vxrm;
+            h->mstatus |= MSTATUS_VS | MSTATUS_SD;
+            break;
+        // H (reached only while V is clear)
+        case CSR_HSTATUS: { // VGEIN is read-only zero (GEILEN 0); HUPMM's reserved 1 and its 3 (PMLEN 16) keep it
+            uint64_t v = val & (HSTATUS_GVA | HSTATUS_SPV | HSTATUS_SPVP | HSTATUS_HU | HSTATUS_VTVM | HSTATUS_VTW |
+                                HSTATUS_VTSR | HSTATUS_HUPMM);
+            h->hstatus = (v & (1ull << 48)) ? ((v & ~HSTATUS_HUPMM) | (h->hstatus & HSTATUS_HUPMM)) : v;
+            break;
+        }
+        case CSR_HEDELEG: h->hedeleg = val & 0xB1FF; break; // causes 0-8, 12, 13 and 15, as Ascalon
+        case CSR_HIDELEG:
+            h->hideleg = val & MIP_VS;
+            irq_recompute_deliverable(h);
+            break;
+        case CSR_HIE:
+            h->mie = (h->mie & ~MIP_VS) | (val & MIP_VS);
+            irq_recompute_deliverable(h);
+            break;
+        case CSR_HIP:
+            h->mip = (h->mip & ~MIP_VSSIP) | (val & MIP_VSSIP);
+            irq_recompute_deliverable(h);
+            break;
+        case CSR_HVIP:
+            h->hvip = val & (MIP_VSTIP | MIP_VSEIP);
+            h->mip = (h->mip & ~MIP_VS) | h->hvip | (val & MIP_VSSIP);
+            clint_refresh_irq(h); // VSTIP is also the timer's
+            irq_recompute_deliverable(h);
+            break;
+        case CSR_HGEIE: break; // read-only zero (GEILEN 0)
+        case CSR_HCOUNTEREN: h->hcounteren = val & 0xFFFFFFFF; break;
+        case CSR_HTIMEDELTA:
+            h->htimedelta = val;
+            clint_refresh_irq(h);
+            break;
+        case CSR_HTVAL: h->htval = val; break;
+        case CSR_HTINST: h->htinst = val; break;
+        case CSR_HGATP: {
+            if (!(*ok = (h->priv == PRIV_M) || !(h->mstatus & MSTATUS_TVM))) {
+                break;
+            }
+            uint32_t mode = val >> SATP_MODE_SHIFT;
+            TTSIM_VERIFY((mode == SATP_MODE_BARE) || (mode == SATP_MODE_SV39), NonContractualBehavior,
+                "hgatp write sets reserved mode: %d", mode); // Bare or Sv39x4
+            h->hgatp = val & ((15ull << 60) | (((1ull << 14) - 1) << 44) | (((1ull << 44) - 1) & ~3ull)); // VMID, PPN
+            tlb_flush(h);
+            break;
+        }
+        case CSR_HENVCFG:
+            if (!(*ok = stateen_ok(h, 0, STATEEN_ENVCFG))) {
+                break;
+            }
+            TTSIM_VERIFY(!(val & ~(ENVCFG_MASK | MENVCFG_STCE | MENVCFG_PBMTE | MENVCFG_ADUE)), NonContractualBehavior,
+                "henvcfg write sets reserved/unimplemented bits: 0x%llx", val);
+            { // PBMTE, ADUE and STCE are written only while menvcfg's are set (else they keep their value)
+                uint64_t keep = ~h->menvcfg & (MENVCFG_PBMTE | MENVCFG_ADUE | MENVCFG_STCE);
+                h->henvcfg = (envcfg_legalize(h->henvcfg, val) & ~keep) | (h->henvcfg & keep);
+            }
+            clint_refresh_irq(h);
+            tlb_flush(h);
+            xlate_update(h);
+            break;
+        case CSR_HSTATEEN0 ... CSR_HSTATEEN0 + 3: { // as mstateen0-3, and only where they're set
+            uint64_t m = ((csr == CSR_HSTATEEN0) ? (STATEEN_SE0 | STATEEN_ENVCFG | 1) : STATEEN_SE0) & h->mstateen[csr & 3];
+            if ((*ok = stateen_ok(h, csr & 3, STATEEN_SE0))) {
+                h->hstateen[csr & 3] = (h->hstateen[csr & 3] & ~m) | (val & m);
+            }
+            break;
+        }
+        case CSR_MTVAL2: h->mtval2 = val; break;
+        case CSR_MTINST: h->mtinst = val; break;
+        case CSR_VSSTATUS:
+            h->alt[ALT_STATUS] = (h->alt[ALT_STATUS] & ~WORLD_STATUS) | (val & WORLD_STATUS);
+            xlate_update(h);
+            break;
+        case CSR_VSIE:
+            h->mie = (h->mie & ~h->hideleg) | ((val << 1) & h->hideleg);
+            irq_recompute_deliverable(h);
+            break;
+        case CSR_VSIP:
+            h->mip = (h->mip & ~(h->hideleg & MIP_VSSIP)) | ((val << 1) & h->hideleg & MIP_VSSIP);
+            irq_recompute_deliverable(h);
+            break;
+        case CSR_VSTVEC: h->alt[ALT_STVEC] = val & ~2ull; break;
+        case CSR_VSSCRATCH: h->alt[ALT_SSCRATCH] = val; break;
+        case CSR_VSEPC: h->alt[ALT_SEPC] = val & ~1ull; break;
+        case CSR_VSCAUSE: h->alt[ALT_SCAUSE] = val; break;
+        case CSR_VSTVAL: h->alt[ALT_STVAL] = val; break;
+        case CSR_VSATP: {
+            uint32_t mode = (val >> 60) & 15;
+            TTSIM_VERIFY((mode == 0) || (mode == 8), NonContractualBehavior, "vsatp write sets reserved mode: %d", mode);
+            h->alt[ALT_SATP] = val;
+            tlb_flush(h);
+            xlate_update(h);
+            break;
+        }
         case CSR_FFLAGS: h->fcsr = (h->fcsr & ~0x1F) | (val & 0x1F); rv64_fpu_mark_dirty(h); break;
         case CSR_FRM: h->fcsr = (h->fcsr & 0x1F) | ((val & 7) << 5); rv64_fpu_mark_dirty(h); break;
         case CSR_FCSR: h->fcsr = val & 0xFF; rv64_fpu_mark_dirty(h); break;
@@ -1981,12 +2517,12 @@ void rv64_sys_write_csr(Rv64SysHartState *h, uint32_t csr, uint64_t val, bool *o
         case CSR_MCYCLE: case CSR_MINSTRET: case CSR_MCYCLE + 3 ... CSR_MCYCLE + HPM_N - 1:
             hpm_fold(h, 1);
             h->hpm_base[csr & 0x1F] = val; // the next instruction reads val: this one isn't counted on top
-            hpm_update(h, 1);
+            hxlate_update(h, 1);
             break;
         case CSR_MCOUNTINHIBIT + 3 ... CSR_MCOUNTINHIBIT + HPM_N - 1:
             hpm_fold(h, 1);
             h->mhpmevent[csr - CSR_MCOUNTINHIBIT] = val & HPM_EV_MASK;
-            hpm_update(h, 1);
+            hxlate_update(h, 1);
             break;
         case CSR_MCYCLE + HPM_N ... CSR_MCYCLE + 31: case CSR_MCOUNTINHIBIT + HPM_N ... CSR_MCOUNTINHIBIT + 31:
             break; // counters 11-31 are read-only zero
@@ -1997,10 +2533,21 @@ void rv64_sys_write_csr(Rv64SysHartState *h, uint32_t csr, uint64_t val, bool *o
 }
 
 void rv64_sys_raise(Rv64SysHartState *h, uint64_t cause, uint64_t tval) {
-    if (h->faults_as_store) [[unlikely]] {
-        cause = (cause == EXC_LOAD_PAGE_FAULT) ? EXC_STORE_PAGE_FAULT : (cause == EXC_LOAD_ACCESS) ? EXC_STORE_ACCESS : cause;
+    if (h->faults_quiet) [[unlikely]] {
+        h->faulted = true;
+        h->quiet_cause = cause;
+        h->quiet_tval = tval;
+        if (!h->hlv) {
+            h->trap_gpa = 0;
+            h->trap_implicit = 0;
+        }
+        return;
     }
-    if ((cause == EXC_BREAKPOINT) || (cause == 8) || (cause == 9) || (cause == 11)) {
+    if (h->faults_as_store) [[unlikely]] {
+        cause = (cause == EXC_LOAD_PAGE_FAULT) ? EXC_STORE_PAGE_FAULT : (cause == EXC_LOAD_ACCESS) ? EXC_STORE_ACCESS :
+                (cause == EXC_LOAD_GUEST_PAGE_FAULT) ? EXC_STORE_GUEST_PAGE_FAULT : cause;
+    }
+    if ((cause == EXC_BREAKPOINT) || ((cause >= 8) && (cause <= 11))) {
         h->ecall_ebreak_count++; // still counted for cycle and mtime, as before
         uint64_t pc = current_insn_pc(h);
         uint64_t npc = pc;
@@ -2018,12 +2565,14 @@ void rv64_sys_xret(Rv64SysHartState *h, bool from_machine) {
     if (h->hpm_filt) {
         hpm_fold(h, 1); // counted in the privilege it ran in
     }
+    bool to_virt = false; // H: MRET returns to V = MPV, and SRET from HS-mode or M-mode to V = hstatus.SPV
     if (from_machine) {
         uint32_t mpp = (h->mstatus & MSTATUS_MPP) >> MSTATUS_MPP_SHIFT;
         uint64_t st = h->mstatus;
+        to_virt = (mpp != PRIV_M) && (st & MSTATUS_MPV);
         st = (st & ~MSTATUS_MIE) | ((st & MSTATUS_MPIE) ? MSTATUS_MIE : 0);
         st |= MSTATUS_MPIE;
-        st &= ~MSTATUS_MPP;
+        st &= ~(MSTATUS_MPP | MSTATUS_MPV);
         if (mpp != PRIV_M) {
             st &= ~MSTATUS_MPRV;
         }
@@ -2031,6 +2580,10 @@ void rv64_sys_xret(Rv64SysHartState *h, bool from_machine) {
         h->priv = mpp;
         h->pc = h->mepc;
     } else {
+        if (!h->virt) {
+            to_virt = h->hstatus & HSTATUS_SPV;
+            h->hstatus &= ~HSTATUS_SPV;
+        }
         uint32_t spp = (h->mstatus & MSTATUS_SPP) ? PRIV_S : PRIV_U;
         uint64_t st = h->mstatus;
         st = (st & ~MSTATUS_SIE) | ((st & MSTATUS_SPIE) ? MSTATUS_SIE : 0);
@@ -2043,10 +2596,13 @@ void rv64_sys_xret(Rv64SysHartState *h, bool from_machine) {
         h->priv = spp;
         h->pc = h->sepc;
     }
+    if (to_virt) {
+        virt_switch(h, true);
+    }
     tlb_flush_l1(h);
-    pm_update(h);
+    xlate_update(h);
     if (h->hpm_filt) {
-        hpm_update(h, 1);
+        hxlate_update(h, 1);
     }
     irq_recompute_deliverable(h); // a pending interrupt may now be deliverable
 }
@@ -2095,6 +2651,12 @@ static uint64_t timer_event_count(const Rv64SysHartState *p_hart, uint64_t which
     uint64_t next = (which & MIP_MTIP) ? clint_cmp_event_count(p_sys, p_sys->mtimecmp[p_hart->hart_id]) : UINT64_MAX;
     if (which & MIP_STIP) {
         next = std::min(next, clint_cmp_event_count(p_sys, p_hart->stimecmp));
+    }
+    if (which & MIP_VSTIP) { // time + htimedelta (wrapping) climbs to vstimecmp before it wraps again
+        uint64_t t = clint_mtime_visible(p_sys), x = t + p_hart->htimedelta;
+        uint64_t at = (x >= p_hart->vstimecmp) ? t : (t + (p_hart->vstimecmp - x));
+        bool now = (p_hart->hvip & MIP_VSTIP) || (x >= p_hart->vstimecmp);
+        next = std::min(next, now ? g_sys.visible_icount : (at < t) ? UINT64_MAX : clint_cmp_event_count(p_sys, at));
     }
     return next;
 }
@@ -2154,19 +2716,125 @@ static uint8_t *translate_host_cached(Rv64SysHartState *p_hart, uint64_t vaddr, 
     return host;
 }
 
+// The bits of the trapping instruction at pc, just fetched: each halfword translated again
+static uint32_t trap_inst(Rv64SysHartState *h, uint64_t pc) {
+    uint32_t inst = 0;
+    h->faults_quiet = true;
+    for (uint32_t i = 0; i < 2; i++) {
+        uint64_t pa;
+        bool page_ok;
+        uint16_t half = 0;
+        if (translate(h, pc + 2 * i, MemAccess::Fetch, 2, &pa, &page_ok)) {
+            rv64_phys_read(h->p_sys, pa, &half, 2);
+        }
+        inst |= uint32_t(half) << (16 * i);
+        if ((half & 3) != 3) {
+            break;
+        }
+    }
+    h->faults_quiet = h->faulted = false;
+    return inst;
+}
+
+// H: mtinst or htinst on a trap into M or HS-mode, as Ascalon writes them: for a misaligned, access, page or
+// guest-page fault of a scalar load, store, AMO, LR, SC, CBO.CLEAN or CBO.ZERO (CBO.INVAL and CBO.FLUSH: 0), or of
+// HLV, HLVX or HSV, the instruction with its immediate cleared and rs1 replaced by the fault address's offset from
+// the access's (a compressed one expanded, then bit 1 cleared); else 0
+static uint32_t trap_tinst(Rv64SysHartState *h, uint64_t cause, uint64_t tval) {
+    if (!((0xA0A0F0ull >> cause) & 1)) { // 4-7, 13, 15, 21, 23
+        return 0;
+    }
+    uint64_t pc = current_insn_pc(h);
+    uint32_t inst = trap_inst(h, pc);
+    uint32_t t, rs1;
+    int64_t imm = 0;
+    if ((inst & 3) != 3) { // the compressed loads and stores (C.FLD ... C.SDSP, Zcb's C.LBU ... C.SH)
+        uint32_t f3 = bits<15,13>(inst);
+        bool q2 = (inst & 3) == 2, store = f3 >= 4;
+        uint32_t r = q2 ? bits<11,7>(inst) : (8 | bits<4,2>(inst));
+        uint32_t width = ((f3 & 3) == 2) ? 2 : 3, op = ((f3 & 3) == 1) ? 0x07 : 0x03;
+        rs1 = q2 ? X_SP : (8 | bits<9,7>(inst));
+        if (q2) {
+            r = store ? bits<6,2>(inst) : r;
+            imm = !store ? ((bits<12,12>(inst) << 5) | ((width == 2) ? ((bits<6,4>(inst) << 2) | (bits<3,2>(inst) << 6)) :
+                                                                    ((bits<6,5>(inst) << 3) | (bits<4,2>(inst) << 6)))) :
+                  (width == 2) ? ((bits<12,9>(inst) << 2) | (bits<8,7>(inst) << 6)) : ((bits<12,10>(inst) << 3) | (bits<9,7>(inst) << 6));
+        } else if (f3 == 4) { // Zcb
+            uint32_t sel = bits<12,10>(inst);
+            imm = (bits<5,5>(inst) << 1) | ((sel & 1) ? 0 : bits<6,6>(inst));
+            store = sel >= 2;
+            width = (sel == 0) ? 4 : (sel == 1) ? (bits<6,6>(inst) ? 1 : 5) : (sel - 2);
+            op = 0x03;
+        } else {
+            imm = (bits<12,10>(inst) << 3) | ((width == 2) ? ((bits<6,6>(inst) << 2) | (bits<5,5>(inst) << 6)) : (bits<6,5>(inst) << 6));
+        }
+        op |= store ? 0x20 : 0;
+        t = ((store ? (r << 20) : (r << 7)) | (width << 12) | op) & ~2u;
+    } else {
+        uint32_t op = inst & 0x7F;
+        rs1 = bits<19,15>(inst);
+        if ((op == 0x03) || ((op == 0x07) && (bits<14,12>(inst) - 1u < 3))) {
+            imm = signed_bits<31,20>(inst);
+            t = inst & 0x000FFFFF;
+        } else if ((op == 0x23) || ((op == 0x27) && (bits<14,12>(inst) - 1u < 3))) {
+            imm = (signed_bits<31,25>(inst) << 5) | bits<11,7>(inst);
+            t = inst & 0x01FFF07F;
+        } else if (op == 0x0F) { // CBO.CLEAN, CBO.ZERO
+            t = (bits<31,20>(inst) == 1 || bits<31,20>(inst) == 4) ? (inst & 0xFFFFF07F) : 0;
+        } else if ((op == 0x2F) || (op == 0x73)) { // AMO, LR, SC; HLV, HLVX, HSV
+            t = inst & 0xFFF07FFF;
+        } else { // vector
+            return 0;
+        }
+        if (!t) {
+            return 0;
+        }
+    }
+    uint64_t addr = rv64_sys_pm_addr(h, h->x_regs[rs1] + imm);
+    return (t & ~(0x1Fu << 15)) | (uint32_t(tval - addr) << 15);
+}
+
+// H: the exceptions whose xtval is a guest virtual address when taken from VS or VU (mstatus.GVA, hstatus.GVA)
+#define GVA_CAUSES 0xB0B0F3ull // misaligned, access and page faults (0, 1, 4-7, 12, 13, 15), guest-page faults (20, 21, 23)
+
 static void take_trap(Rv64SysHartState *p_hart, uint64_t *npc, uint64_t cause, uint64_t tval, bool is_interrupt) {
     uint32_t old_prv = p_hart->priv;
+    bool old_virt = p_hart->virt;
     // ECALL and EBREAK are counted (in the privilege they ran in), faulting instructions aren't
-    uint64_t inc = !is_interrupt && ((cause == EXC_BREAKPOINT) || (cause == 8) || (cause == 9) || (cause == 11));
+    uint64_t inc = !is_interrupt && ((cause == EXC_BREAKPOINT) || ((cause >= 8) && (cause <= 11)));
     if (p_hart->hpm_filt) {
         hpm_fold(p_hart, inc);
     }
     uint64_t code_bit = 1ull << (cause & 63);
     uint64_t deleg = is_interrupt ? p_hart->mideleg : p_hart->medeleg;
     bool to_s = (p_hart->priv <= 1) && (deleg & code_bit);
+    // H: from VS or VU, hideleg or hedeleg delegates on to VS-mode; anything else taken from them leaves V
+    bool to_vs = to_s && old_virt && ((is_interrupt ? p_hart->hideleg : p_hart->hedeleg) & code_bit);
+    // (a load's or store's from M-mode under MPRV with MPV, or HLV's or HSV's, too)
+    bool vdata = (p_hart->hlv || (p_hart->xlate_mode == XLATE_VIRT)) && (cause != 0) && (cause != 1) && (cause != 12);
+    bool gva = (old_virt || vdata) && !is_interrupt && ((GVA_CAUSES >> cause) & 1);
+    uint32_t tinst = (is_interrupt || to_vs) ? 0 : trap_tinst(p_hart, cause, tval);
+    uint64_t gpa = p_hart->trap_gpa;
+    if (p_hart->trap_implicit && !is_interrupt && (cause >= EXC_INST_GUEST_PAGE_FAULT)) {
+        tinst = 0x3000 | ((p_hart->trap_implicit - 1) << 5); // a VS-stage PTE's read or write
+    }
+    p_hart->trap_gpa = 0;
+    p_hart->trap_implicit = 0;
+    if (old_virt && !to_vs) {
+        virt_switch(p_hart, false);
+    }
 
-    uint64_t cause_val = cause | (is_interrupt ? (1ull << 63) : 0);
+    uint64_t cause_val = (cause - (to_vs && is_interrupt)) | (is_interrupt ? (1ull << 63) : 0); // VS sees VSxI as SxI
     uint64_t epc = current_insn_pc(p_hart);
+    if (to_s && !to_vs) {
+        uint64_t hs = p_hart->hstatus & ~(HSTATUS_SPV | HSTATUS_GVA);
+        if (old_virt) {
+            hs = (hs & ~HSTATUS_SPVP) | HSTATUS_SPV | (uint64_t(old_prv & 1) << 8);
+        }
+        p_hart->hstatus = hs | (gva ? HSTATUS_GVA : 0);
+        p_hart->htval = gpa;
+        p_hart->htinst = tinst;
+    }
     if (to_s) {
         p_hart->sepc = epc;
         p_hart->scause = cause_val;
@@ -2185,18 +2853,20 @@ static void take_trap(Rv64SysHartState *p_hart, uint64_t *npc, uint64_t cause, u
         p_hart->mtval = tval;
         uint64_t ms = p_hart->mstatus;
         uint64_t mie = (ms >> 3) & 1;
-        ms &= ~((1ull << 3) | (1ull << 7) | (3ull << 11));
-        ms |= (mie << 7) | (uint64_t(p_hart->priv) << 11);
+        ms &= ~((1ull << 3) | (1ull << 7) | (3ull << 11) | MSTATUS_MPV | MSTATUS_GVA);
+        ms |= (mie << 7) | (uint64_t(p_hart->priv) << 11) | (old_virt ? MSTATUS_MPV : 0) | (gva ? MSTATUS_GVA : 0);
         p_hart->mstatus = ms;
         p_hart->priv = 3;
+        p_hart->mtval2 = gpa;
+        p_hart->mtinst = tinst;
         *npc = trap_vector(p_hart->mtvec, cause_val);
     }
     if (p_hart->priv != old_prv) {
         tlb_flush_l1(p_hart);
     }
-    pm_update(p_hart);
+    xlate_update(p_hart);
     if (p_hart->hpm_filt) {
-        hpm_update(p_hart, inc);
+        hxlate_update(p_hart, inc);
     }
     irq_recompute_deliverable(p_hart);
 }
@@ -2227,20 +2897,26 @@ static void irq_recompute_deliverable(Rv64SysHartState *p_hart) {
     bool sie = (ms >> 1) & 1;
 
     uint64_t m_enabled = enabled & ~mideleg;
-    uint64_t s_enabled = enabled & mideleg;
+    uint64_t s_enabled = enabled & mideleg & ~p_hart->hideleg;
+    uint64_t vs_enabled = enabled & p_hart->hideleg; // H: to VS-mode, while V is set (sie is then vsstatus.SIE)
     if (!((p_hart->priv < 3) || ((p_hart->priv == 3) && mie))) {
         m_enabled = 0;
     }
-    if (!((p_hart->priv < 1) || ((p_hart->priv == 1) && sie))) {
-        s_enabled = 0;
+    if (p_hart->virt) { // HS-mode's interrupts are always enabled in VS and VU
+        vs_enabled = ((p_hart->priv < 1) || sie) ? vs_enabled : 0;
+    } else {
+        vs_enabled = 0;
+        if (!((p_hart->priv < 1) || ((p_hart->priv == 1) && sie))) {
+            s_enabled = 0;
+        }
     }
-    p_hart->irq_deliverable = m_enabled | s_enabled;
+    p_hart->irq_deliverable = m_enabled | s_enabled | vs_enabled;
     irq_reschedule(p_hart);
 }
 
 static void hart_write_mip(Rv64SysHartState *p_hart, uint64_t v) {
     clint_refresh_irq(p_hart);
-    uint64_t sw = (MIP_SSIP | MIP_STIP | MIP_LCOFIP) & ~timer_ip(p_hart);
+    uint64_t sw = (MIP_SSIP | MIP_STIP | MIP_LCOFIP | MIP_VSSIP) & ~timer_ip(p_hart);
     p_hart->mip = (v & sw) | (p_hart->mip & ~sw);
     p_hart->mip_seip_sw = v & MIP_SEIP;
     plic_update(p_hart->p_sys);
@@ -2258,7 +2934,7 @@ static void wfi_advance_virtual_time(Rv64SysHartState *p_hart) {
 static bool hart_has_wfi_wake_event(Rv64SysHartState *p_hart) {
     clint_refresh_irq(p_hart);
     hpm_overflow(p_hart);
-    return (p_hart->mip & (MIP_PLATFORM_MASK | timer_ip(p_hart) | (p_hart->mie & MIP_LCOFIP))) != 0;
+    return (p_hart->mip & (MIP_PLATFORM_MASK | timer_ip(p_hart) | (p_hart->mie & (MIP_LCOFIP | MIP_VS)))) != 0;
 }
 
 static bool hart_can_run_after_schedule_yield(Rv64SysHartState *p_hart) {
@@ -2337,6 +3013,8 @@ static void clint_refresh_irq(Rv64SysHartState *p_hart) {
     if (p_hart->menvcfg & MENVCFG_STCE) {
         mip = (clint_mtime_visible(p_sys) >= p_hart->stimecmp) ? (mip | MIP_STIP) : (mip & ~MIP_STIP);
     }
+    bool vs_timer = (timer_ip(p_hart) & MIP_VSTIP) && (clint_mtime_visible(p_sys) + p_hart->htimedelta >= p_hart->vstimecmp);
+    mip = (mip & ~MIP_VSTIP) | (vs_timer ? MIP_VSTIP : 0) | (p_hart->hvip & MIP_VSTIP);
     if (p_sys->msip[hart_id] & 1) {
         mip |= MIP_MSIP;
     } else {
@@ -2368,6 +3046,10 @@ static void check_interrupts(Rv64SysHartState *p_hart) {
         mip = (clint_mtime_visible(p_sys) >= p_hart->stimecmp) ? (mip | MIP_STIP) : (mip & ~MIP_STIP);
         p_hart->mip = mip;
     }
+    if ((deliverable & timer_ip(p_hart) & MIP_VSTIP)) [[unlikely]] {
+        clint_refresh_irq(p_hart);
+        mip = p_hart->mip;
+    }
     uint64_t all = mip & deliverable;
     if (!all) [[likely]] {
         return irq_reschedule(p_hart);
@@ -2376,8 +3058,10 @@ static void check_interrupts(Rv64SysHartState *p_hart) {
     int cause = -1;
     if (all & ~p_hart->mideleg) {
         all &= ~p_hart->mideleg; // interrupts to M-mode go first
+    } else if (all & ~p_hart->hideleg) {
+        all &= ~p_hart->hideleg; // then those to HS-mode
     }
-    static const int pri[] = {11, 3, 7, 9, 1, 5, 13}; // MEI, MSI, MTI, SEI, SSI, STI, LCOFI
+    static const int pri[] = {11, 3, 7, 9, 1, 5, 10, 2, 6, 13}; // MEI, MSI, MTI, SEI, SSI, STI, VSEI, VSSI, VSTI, LCOFI
     for (size_t i = 0; i < std::size(pri); i++) {
         if (all & (1ull << pri[i])) {
             cause = pri[i];
