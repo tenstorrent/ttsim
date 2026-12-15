@@ -20,7 +20,8 @@ fi
 cat > /etc/apt/sources.list <<'EOF'
 # This image has no network device, so apt has no sources. Install a package from a .deb copied onto the disk
 # (sudo apt install ./x.deb), or add it to packages.txt and build a new image. The packages came from
-# http://ports.ubuntu.com/ubuntu-ports, suites noble, noble-updates and noble-security.
+# http://ports.ubuntu.com/ubuntu-ports, suites resolute, resolute-updates
+# and resolute-security.
 EOF
 cat > /etc/fstab <<'EOF'
 /dev/vda / ext4 defaults,noatime 0 1

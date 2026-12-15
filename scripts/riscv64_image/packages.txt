@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: (c) 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-# Packages installed in the ttsim-riscv64 rootfs: the 328 of the earlier debootstrap-built image (its
-# /var/lib/dpkg/status), plus the kernel, whose /boot gives Image (no initrd), and its headers, for building
-# out-of-tree modules in the guest. apt adds their dependencies (Recommends off); the resolved set with versions
-# is resolve.sh's debs/SHA256SUMS.
+# Packages installed in the ttsim-riscv64 rootfs (Ubuntu 26.04): a minimal Ubuntu userspace with build-essential and
+# python3, plus the kernel (linux-image-virtual: the generic kernel without linux-firmware), whose /boot gives Image (no
+# initrd), and its headers, for building out-of-tree modules in the guest. apt adds their dependencies (Recommends
+# off); the resolved set with versions is resolve.sh's debs/SHA256SUMS.
 adduser
 apt
 apt-utils
@@ -22,8 +22,6 @@ console-setup
 console-setup-linux
 coreutils
 cpp
-cpp-13
-cpp-13-riscv64-linux-gnu
 cpp-riscv64-linux-gnu
 cron
 cron-daemon-common
@@ -54,14 +52,8 @@ fontconfig-config
 fonts-dejavu-core
 fonts-dejavu-mono
 g++
-g++-13
-g++-13-riscv64-linux-gnu
 g++-riscv64-linux-gnu
 gcc
-gcc-13
-gcc-13-base
-gcc-13-riscv64-linux-gnu
-gcc-14-base
 gcc-riscv64-linux-gnu
 gir1.2-girepository-2.0
 gir1.2-glib-2.0
@@ -84,7 +76,6 @@ iputils-ping
 iso-codes
 kbd
 keyboard-configuration
-keyboxd
 kmod
 krb5-locales
 less
@@ -94,10 +85,8 @@ libalgorithm-diff-xs-perl
 libalgorithm-merge-perl
 libaom3
 libapparmor1
-libapt-pkg6.0t64
 libargon2-1
 libasan8
-libassuan0
 libatm1t64
 libatomic1
 libattr1
@@ -143,7 +132,6 @@ libfile-fcntllock-perl
 libfontconfig1
 libfreetype6
 libfribidi0
-libgcc-13-dev
 libgcc-s1
 libgcrypt20
 libgd3
@@ -162,7 +150,6 @@ libheif-plugin-aomenc
 libheif-plugin-libde265
 libheif1
 libhogweed6t64
-libicu74
 libidn2-0
 libisl23
 libitm1
@@ -204,13 +191,10 @@ libpam-runtime
 libpam-systemd
 libpam0g
 libpcre2-8-0
-libperl5.38t64
 libpng16-16t64
 libpopt0
 libproc2-0
 libpython3-stdlib
-libpython3.12-minimal
-libpython3.12-stdlib
 libreadline8t64
 libsasl2-2
 libsasl2-modules
@@ -220,14 +204,12 @@ libselinux1
 libsemanage-common
 libsemanage2
 libsepol2
-libsframe1
 libsharpyuv0
 libslang2
 libsmartcols1
 libsqlite3-0
 libss2
 libssl3t64
-libstdc++-13-dev
 libstdc++6
 libsystemd-shared
 libsystemd0
@@ -249,7 +231,6 @@ libx11-data
 libxau6
 libxcb1
 libxdmcp6
-libxml2
 libxpm4
 libxtables12
 libxxhash0
@@ -280,7 +261,6 @@ passwd
 patch
 perl
 perl-base
-perl-modules-5.38
 pinentry-curses
 procps
 python-apt-common
@@ -299,8 +279,6 @@ python3-pygments
 python3-rich
 python3-typing-extensions
 python3-yaml
-python3.12
-python3.12-minimal
 readline-common
 rpcsvc-proto
 rsyslog
@@ -333,6 +311,5 @@ xkb-data
 xxd
 xz-utils
 zlib1g
-linux-headers-6.17.0-14-generic
-linux-image-6.17.0-14-generic
-linux-modules-6.17.0-14-generic
+linux-headers-virtual
+linux-image-virtual

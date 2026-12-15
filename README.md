@@ -181,22 +181,24 @@ sudo insmod tenstorrent.ko
 ## Full-System Simulation with ttsim-riscv64
 Where the `libttsim.so` path models a Tenstorrent *chip*, **ttsim-riscv64** is the other face of
 the simulator: a full-system simulator of an entire RISC-V computer that boots OpenSBI and the Linux
-kernel (including up to 16 harts for SMP), all the way to an Ubuntu userspace shell, in approximately
-1 minute. It is not a Tenstorrent chip: it is built with `-DTTSIM_RV64_SYSTEM=1` and leverages the
-shared, tiny, efficient (>200 MIPS) RISC-V interpreter core already built into `ttsim`.
+kernel (including up to 16 harts for SMP), all the way to an Ubuntu 26.04 userspace shell, in about a
+minute. It is not a Tenstorrent chip: it is built with `-DTTSIM_RV64_SYSTEM=1` and leverages the
+shared, tiny, efficient (>200 MIPS) RISC-V interpreter core already built into `ttsim`. Its harts
+implement the RVA23U64 and RVA23S64 profiles, including the vector extension (VLEN 256) and the
+hypervisor extension (H). Where the spec leaves a choice open, they follow Tenstorrent's Ascalon core.
 
 Build:
 ```bash
-./make.py src/_out/release_riscv64/ttsim
+./make.py src/_out/riscv64/ttsim
 ```
 
-The released ttsim-riscv64 binaries are built on Ubuntu 24.04 and need glibc 2.38 or newer (Ubuntu 24.04 or
-later). On Ubuntu 22.04, build it from source as above.
+The released ttsim-riscv64 binaries need glibc 2.38 or newer (Ubuntu 24.04 or later); on Ubuntu 22.04, build
+from source as above. Releases before v1.19.0 predate the vector extension, so they can't run RVA23 binaries.
 
 Boot Linux (OpenSBI `fw_dynamic` firmware + a kernel `Image` + a flattened device tree), e.g. an 8-hart SMP
 boot with a virtio-blk disk and an interactive console:
 ```bash
-src/_out/release_riscv64/ttsim --harts 8 -i \
+src/_out/riscv64/ttsim --harts 8 -i \
     --entry 0x80000000 --set-reg a0 0 --set-reg a1 0x88800000 \
     --fw-dynamic-next 0x80200000 \
     --load-bin fw_dynamic.bin 0x80000000 --load-bin Image 0x80200000 \
@@ -210,8 +212,8 @@ builds) mounts `root=/dev/vda` itself, so no initrd is needed. To boot your own 
 properties for where it lies in memory.
 
 `--fw-dynamic-next <addr>` gives OpenSBI's `fw_dynamic` the kernel's address and leaves the device tree where
-`a1` points. `fw_jump.bin` boots too, without the option, but it copies the device tree to 0x82200000, which
-overwrites part of a kernel image larger than 32 MiB (Ubuntu's riscv64 kernel is 43.7 MB).
+`a1` points. `fw_jump.bin` copies the device tree to 0x82200000 instead, inside any kernel `Image` over 32 MiB
+(Ubuntu 26.04's is 48 MB).
 
 `-i` attaches the simulated UART console to your terminal. Ctrl-C is hooked and passed into the
 simulator, so use Ctrl-\ if you need to forcibly exit.
@@ -222,9 +224,9 @@ write them to the image file itself.
 `--stop-on-uart-text <text>` ends the run when the console output contains `<text>` (e.g. the shell prompt) and
 prints the instruction count and wall time at that point, to measure boot time.
 
-[docs/riscv64_image.md](docs/riscv64_image.md) shows how to build a bootable Ubuntu image (firmware, kernel and
-disk image, no initrd) from scratch: no root or QEMU needed, and byte-for-byte reproducible. It needs ttsim
-v1.16.0 or later.
+[docs/riscv64_image.md](docs/riscv64_image.md) shows how to build a bootable Ubuntu 26.04 image (firmware, kernel
+and disk image, no initrd) from scratch: no root or QEMU needed, and byte-for-byte reproducible. Ubuntu 26.04 is
+built for RVA23, so every binary in it may use the vector extension.
 
 Note that your .dtb must declare more harts in order for Linux to use them.
 
@@ -239,18 +241,18 @@ a few hundred KB of total simulator code, and with no external dependencies beyo
 
 ```bash
 # Build the Wormhole chip model (libttsim.so) and the ttsim-riscv64 host system:
-./make.py src/_out/release_wh/libttsim.so src/_out/release_riscv64/ttsim
+./make.py src/_out/wh/libttsim.so src/_out/riscv64/ttsim
 
 # Boot Linux with the Wormhole chip attached over (simulated) PCIe -- the DTB declares the ECAM bus:
-src/_out/release_riscv64/ttsim -i \
+src/_out/riscv64/ttsim -i \
     --entry 0x80000000 --set-reg a0 0 --set-reg a1 0x88800000 \
     --fw-dynamic-next 0x80200000 \
     --load-bin fw_dynamic.bin 0x80000000 --load-bin Image      0x80200000 \
     --load-bin board.dtb  0x88800000 \
-    --tt-device src/_out/release_wh/libttsim.so --disk disk.img
+    --tt-device src/_out/wh/libttsim.so --disk disk.img
 ```
 
-Make sure your disk.img is already pre-populated with `build-essential linux-headers-generic` (the image
+Make sure your disk.img is already pre-populated with `build-essential`, your kernel's headers (the image
 [docs/riscv64_image.md](docs/riscv64_image.md) builds has both) and the tt-kmd source. Inside the guest, build
 and load `tt-kmd` exactly as for the QEMU path above:
 ```bash

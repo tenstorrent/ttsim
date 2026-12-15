@@ -57,7 +57,7 @@ if [ -x /stage2/customize ]; then
 fi
 
 # Logs and caches whose contents record when or how the build ran, not what it installed
-rm -rf /var/log/dpkg.log /var/log/alternatives.log /var/log/apt /var/log/bootstrap.log \
+rm -rf /var/log/dpkg.log /var/log/alternatives.log /var/log/apt/* /var/log/bootstrap.log \
     /var/cache/ldconfig/aux-cache /var/lib/dpkg/status-old /var/lib/dpkg/diversions-old \
     /var/lib/dpkg/statoverride-old /var/cache/debconf/config.dat-old /var/cache/debconf/templates.dat-old \
     /var/cache/debconf/passwords.dat-old /etc/passwd- /etc/group- /etc/shadow- /etc/gshadow- /etc/subuid- \

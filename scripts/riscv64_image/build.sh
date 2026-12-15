@@ -7,17 +7,16 @@
 #
 #     build.sh <inputs-dir> <ttsim-riscv64> <minimal.dts> <out-dir>
 #
-# <inputs-dir> is resolve.sh's riscv64-image-inputs-<snapshot>. <ttsim-riscv64> must be v1.16.0 or later (it needs
-# --disk-persist, the SiFive test device and --fw-dynamic-next, and earlier releases let guest code access host
-# memory through device accesses), and <minimal.dts> needs its syscon-poweroff node (ttsim's own
-# data/riscv64/minimal.dts has it).
+# <inputs-dir> is resolve.sh's riscv64-image-inputs-<snapshot>. <ttsim-riscv64> must have the vector extension
+# (v1.19.0 or later, or built from this tree): stage 2 runs the image's own RVA23 binaries. <minimal.dts> needs its
+# syscon-poweroff node (ttsim's own data/riscv64/minimal.dts has it).
 # Needs python3, e2fsprogs >= 1.47 (mke2fs -d sorts directories), zstd, dtc and fdtput.
 #
 # Writes <out-dir>/: Image, fw_dynamic.bin, fw_dynamic.elf, fw_jump.bin, fw_jump.elf,
 # ubuntu-riscv64-minimal.img (4 GiB ext4), rootfs.tar (the image's tree), rootfs.list (its canonical listing),
 # SHA256SUMS, and stage2.log (the guest console). There is no initrd: the kernel mounts root=/dev/vda itself.
-# Prints "build: DONE" or "build: FAILED: <step>". About 45-60 minutes on a 32-core machine, most of it
-# stage 2 (dpkg in the guest).
+# Prints "build: DONE" or "build: FAILED: <step>". About 70 minutes on a busy 32-core machine, most of it
+# stage 2 (dpkg in the guest, on one core).
 
 set -eu
 I="$(realpath "${1:?usage: build.sh <inputs-dir> <ttsim> <minimal.dts> <out-dir>}")"
@@ -26,11 +25,22 @@ DTS="$(realpath "$3")"
 O="$4"
 H="$(cd "$(dirname "$0")" && pwd)"
 fail() { echo "build: FAILED: $1"; [ -f "${2:-}" ] && tail -c 3000 "$2"; exit 1; }
+# kernel <tar> <out>: the kernel from the tree's /boot as a raw Image. Ubuntu's riscv64 kernel is an EFI zboot image
+# ("MZ", then "zimg", the payload's offset and size as little-endian u32s at 8 and 12, its compression at 24), and
+# ttsim-riscv64 boots without EFI, so the Image is the payload, decompressed.
+kernel() {
+    python3 -I "$H/ext4tar.py" get "$1" "boot/vmlinuz-$KVER" "$2.vmlinuz" || return 1
+    [ "$(dd if="$2.vmlinuz" bs=1 skip=4 count=4 2> /dev/null)" = zimg ] || { mv "$2.vmlinuz" "$2"; return; }
+    [ "$(dd if="$2.vmlinuz" bs=1 skip=24 count=4 2> /dev/null)" = zstd ] || return 1
+    off="$(od -An -t u4 -j 8 -N 4 "$2.vmlinuz" | tr -d ' ')"
+    size="$(od -An -t u4 -j 12 -N 4 "$2.vmlinuz" | tr -d ' ')"
+    tail -c +$((off + 1)) "$2.vmlinuz" | head -c "$size" | zstd -dq > "$2" && rm "$2.vmlinuz"
+}
 
 E="$(cat "$I/epoch")"
 export SOURCE_DATE_EPOCH="$E" TZ=UTC LC_ALL=C
 (cd "$I" && sha256sum --quiet -c MANIFEST) || fail "inputs do not match their MANIFEST"
-KVER="$(ls "$I/debs" | sed -n 's/^linux-image-\([^_]*\)_.*/\1/p')"
+KVER="$(ls "$I/debs" | sed -n 's/^linux-image-\([0-9][^_]*\)_.*/\1/p')"
 [ -n "$KVER" ] || fail "no linux-image .deb in the inputs"
 mkdir -p "$O/tmp"
 cd "$O"
@@ -40,7 +50,7 @@ export TMPDIR="$PWD/tmp"
 echo "build: stage 1 (kernel $KVER, SOURCE_DATE_EPOCH $E)"
 python3 -I "$H/stage1.py" "$I/debs" "$I/debs/SHA256SUMS" "$H/guest" "$E" stage1.tar || fail "stage1.py"
 python3 -I "$H/ext4tar.py" build stage1.tar stage2.img --size $((8 << 30)) --epoch "$E" || fail "stage-2 disk"
-python3 -I "$H/ext4tar.py" get stage1.tar "boot/vmlinuz-$KVER" stage2-Image || fail "kernel from stage 1"
+kernel stage1.tar stage2-Image || fail "kernel from stage 1"
 OPENSBI="$(ls "$I"/firmware/opensbi_*.deb)"
 for f in fw_dynamic.bin fw_dynamic.elf fw_jump.bin fw_jump.elf; do
     python3 -I "$H/stage1.py" --file "$OPENSBI" "usr/lib/riscv64-linux-gnu/opensbi/generic/$f" "$f" ||
@@ -64,7 +74,7 @@ debugfs -R 'dump /stage2/rootfs.tar rootfs.tar' stage2.img > /dev/null 2>&1 && [
 echo "build: image"
 python3 -I "$H/ext4tar.py" build rootfs.tar ubuntu-riscv64-minimal.img --size $((4 << 30)) --epoch "$E" ||
     fail "ext4 image"
-python3 -I "$H/ext4tar.py" get rootfs.tar "boot/vmlinuz-$KVER" Image || fail "Image"
+kernel rootfs.tar Image || fail "Image"
 python3 -I "$H/ext4tar.py" list --tar rootfs.tar > rootfs.list || fail "listing"
 rm -f stage1.tar stage2.img stage2-Image stage2.dtb
 rmdir tmp
