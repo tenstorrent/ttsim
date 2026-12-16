@@ -228,13 +228,25 @@ prints the instruction count and wall time at that point, to measure boot time.
 and disk image, no initrd) from scratch: no root or QEMU needed, and byte-for-byte reproducible. Ubuntu 26.04 is
 built for RVA23, so every binary in it may use the vector extension.
 
-Note that your .dtb must declare more harts in order for Linux to use them.
+Linux uses only the harts the device tree declares, and `data/riscv64/minimal.dts` declares one. For an
+N-hart boot, give the DTS N copies of its `cpu@0` node (`cpu@1` with `reg = <1>` and its own interrupt controller
+label `cpu1_intc`, and so on), and list every hart's interrupt controller, in hart order, in the CLINT's and the
+PLIC's `interrupts-extended`. For 2 harts:
+```
+interrupts-extended = <&cpu0_intc 3>, <&cpu0_intc 7>, <&cpu1_intc 3>, <&cpu1_intc 7>;   // clint
+interrupts-extended = <&cpu0_intc 11>, <&cpu0_intc 9>, <&cpu1_intc 11>, <&cpu1_intc 9>; // plic
+```
+Then pass the same N to `--harts` (at most 16). Harts past the ones the device tree declares just sleep. A device
+tree that declares more harts than `--harts` doesn't boot.
 
 ### Bringing up a Tenstorrent chip inside the guest
 ttsim-riscv64 can host a Tenstorrent AI accelerator: pass `--tt-device <libttsim.so>` and it `dlopen`s
 the chip model and presents it to the guest as a PCIe endpoint - an ECAM config region plus the chip's
 BAR windows - just as [ttsim-qemu](#running-ttsim-as-a-qemu-pci-device) does for QEMU. The guest device
-tree must declare a `pci-host-ecam-generic` bus at the ECAM base at `0x30000000`. Then
+tree must declare a `pci-host-ecam-generic` bus at the ECAM base at `0x30000000`: `data/riscv64/minimal.dts`
+has one commented out (without `--tt-device`, ECAM accesses are refused), so uncomment it, and set
+`/chosen/linux,pci-probe-only` so Linux keeps the BAR addresses the device reports (ttsim-riscv64 decodes the
+BARs where it placed them at attach and doesn't follow a guest that moves them). Then
 [tt-kmd](https://github.com/tenstorrent/tt-kmd) binds to it and exposes `/dev/tenstorrent/0`, providing
 you with an entire simulated RISC-V computer with an AI hardware accelerator, running Linux - all in just
 a few hundred KB of total simulator code, and with no external dependencies beyond libc.
@@ -242,6 +254,11 @@ a few hundred KB of total simulator code, and with no external dependencies beyo
 ```bash
 # Build the Wormhole chip model (libttsim.so) and the ttsim-riscv64 host system:
 ./make.py src/_out/wh/libttsim.so src/_out/riscv64/ttsim
+
+# The device tree, with the PCIe bus enabled:
+sed -e '/^ *\/\*$/d' -e '/^ *\*\/$/d' data/riscv64/minimal.dts > board.dts
+dtc -q -I dts -O dtb -o board.dtb board.dts
+fdtput -t x board.dtb /chosen linux,pci-probe-only 1
 
 # Boot Linux with the Wormhole chip attached over (simulated) PCIe -- the DTB declares the ECAM bus:
 src/_out/riscv64/ttsim -i \

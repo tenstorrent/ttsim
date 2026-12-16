@@ -196,6 +196,10 @@ ends at the prompt and prints `ttsim: stop text found after <N> instructions, <W
 deterministic for a given `ttsim-riscv64` build and boot set; the reference build above reaches the prompt in
 5 136 486 453 instructions on the `ttsim-riscv64` this recipe was checked with.
 
+To boot several harts, add `--harts <N>` and a device tree that declares N harts: the
+[README](../README.md#full-system-simulation-with-ttsim-riscv64) shows how to make one. The instruction count above is
+for one hart; more harts take more.
+
 ## Scripted runs
 
 To run a workload without typing, give the console its input, and mark what you want measured with text it prints:
