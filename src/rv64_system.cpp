@@ -803,8 +803,7 @@ static uint64_t rtc_read(RvSystem *p_sys, uint32_t offset) {
     switch (offset) {
         case 0x00: {
             uint64_t insns = p_sys->visible_icount;
-            // XXX Tweak formula for cases where 100 / timer_insns_per_tick is not integral?
-            uint64_t ns = RTC_BASE_NS + insns * (100 / p_sys->timer_insns_per_tick);
+            uint64_t ns = RTC_BASE_NS + insns * 100 / p_sys->timer_insns_per_tick;
             p_sys->rtc_latched_high = uint32_t(ns >> 32);
             return uint32_t(ns);
         }

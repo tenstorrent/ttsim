@@ -842,8 +842,8 @@ template<class T> static void RV_XLEN_PREFIX(atomic)(RiscvHartState *p_hart, uin
         return;
     }
 #else
-    TTSIM_VERIFY(!(addr & (sizeof(T) - 1)), UndefinedBehavior, "unaligned addr=0x%llx", uint64_t(addr));
     TTSIM_VERIFY(addr < p_hart->sram_size, UndefinedBehavior, "addr=0x%llx not in sram", uint64_t(addr));
+    TTSIM_VERIFY(!(addr & (sizeof(T) - 1)), UndefinedBehavior, "unaligned addr=0x%llx", uint64_t(addr));
     auto *p_sram = &p_hart->p_sram[addr];
     T old_val = mem_rd<T>(p_sram);
     T src_val = T(p_hart->x_regs[r_src]);

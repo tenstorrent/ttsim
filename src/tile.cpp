@@ -20,6 +20,9 @@ static constexpr uint32_t NIU_CFG_0_CMD_BUFFER_FIFO_EN = 1u << 16;
 static uint64_t translate_pci_dma_addr(uint64_t addr, uint32_t size);
 static std::pair<char, uint32_t> coord_to_tile(uint32_t coord);
 static uint32_t tile_to_coord(char tile_type, uint32_t tile_id);
+#if TT_ARCH_VERSION == 1
+static uint32_t pcie_usage(uint32_t chip_id);
+#endif
 
 template<char tile_type>
 static inline auto get_tile(uint32_t tile_id) {
@@ -238,7 +241,8 @@ void base_tile_init(BaseTile *p_tile, uint32_t tile_id) {
             uint32_t physical_y = GDDR_ROWS[row];
             noc_translation_table_set(p_tile->noc_translation_y[noc], 12 + row, noc ? 11 - physical_y : physical_y);
         }
-        noc_translation_table_set(p_tile->noc_translation_x[noc], 19, noc ? 14 : 2);
+        uint32_t pcie_x = tile_to_coord('P', 0) & 63;
+        noc_translation_table_set(p_tile->noc_translation_x[noc], 19, noc ? 16 - pcie_x : pcie_x);
         noc_translation_table_set(p_tile->noc_translation_y[noc], 24, noc ? 11 : 0);
         for (uint32_t eth = 0; eth < __builtin_popcount(ETH_LIVE_STATUS_MASK); eth++) {
             uint32_t physical_x = TENSIX_HARVESTING_ORDER[eth];
@@ -414,14 +418,9 @@ static uint32_t asic_location(uint32_t chip_id) {
 }
 
 #if TT_ARCH_VERSION == 1
+// PCIe 1 is the endpoint (4) on a P300's location-1 chip and on every BH Galaxy chip; PCIe 0 (1) everywhere else
 static uint32_t pcie_usage(uint32_t chip_id) {
-    if (g_num_chips == 8) {
-        return 1; // each P150 uses its PCIe0 endpoint
-    } else if (g_num_chips <= 4) {
-        return asic_location(chip_id) ? 4 : 1; // the P300's loc-1 ASIC owns the x4 link
-    } else {
-        return (chip_id & 1) ? 4 : 1;
-    }
+    return ((g_num_chips == 32) || ((g_num_chips <= 4) && asic_location(chip_id))) ? 4 : 1;
 }
 #endif
 
@@ -715,9 +714,8 @@ static uint32_t tile_to_coord(char tile_type, uint32_t tile_id) {
         TTSIM_ASSERT(tile_id == 0);
         return (0 | (3 << 6));
 #else
-        TTSIM_ASSERT(tile_id <= 1);
-        TTSIM_VERIFY(!tile_id, UnsupportedFunctionality, "PCIE tile 1 access");
-        return (2 | (0 << 6));
+        TTSIM_ASSERT(!tile_id); // the chip's endpoint
+        return (pcie_usage(g_current_chip_id) == 4) ? 11 : 2;
 #endif
     } else
     {
@@ -790,11 +788,11 @@ static std::pair<char, uint32_t> coord_to_tile(uint32_t coord) {
         case 9 | (7 << 6):
             return {'D', 7}; // DRAM channel 7
         case 2 | (0 << 6):
-            return {'P', 0}; // PCIE tile 0
+        case 11 | (0 << 6):
+            TTSIM_VERIFY(coord == tile_to_coord('P', 0), UnsupportedFunctionality, "access to the PCIe tile that isn't the endpoint");
+            return {'P', 0};
         case 8 | (0 << 6):
             return {'A', 0}; // ARC tile (just one)
-        case 11 | (0 << 6):
-            TTSIM_ERROR(UnsupportedFunctionality, "PCIE tile 1 access"); // would be {'P', 1}
 #endif
         default:
             break;
@@ -1267,6 +1265,10 @@ static uint32_t base_noc_regs_rd32(const BaseTile *p_tile, char tile_type, uint3
 uint32_t pcie_niu_rd32(uint32_t noc_instance, uint32_t offset) {
     return base_noc_regs_rd32(&g_p_tile.base, 'P', 0, noc_instance, offset);
 }
+
+uint32_t pcie_coord() {
+    return tile_to_coord('P', 0);
+}
 #endif
 
 #if TT_ARCH_VERSION == 0
@@ -1373,6 +1375,21 @@ static void noc_check_self_overlap(uint64_t src_addr, uint64_t dst_addr, uint64_
         UnpredictableValue, "transfer within one tile: src_addr=0x%llx and dst_addr=0x%llx overlap, size=%llu",
         src_addr, dst_addr, size);
 }
+
+#if TT_ARCH_VERSION == 1
+// A core's DRAM request on a dynamic VC can wedge NOC 1; one on NOC 1 to a channel's MRISC endpoint, which the ARC
+// firmware reads over NOC 0, can make the endpoint drop one NOC's requests (HW erratum BH-100). mrisc_coords holds the
+// firmware's default endpoints.
+static void noc_check_dram_request(uint32_t noc_instance, uint32_t noc_ctrl, uint32_t coord, uint32_t channel) {
+    static const uint32_t mrisc_coords[8] = {
+        0 | (11 << 6), 0 | (2 << 6), 0 | (9 << 6), 0 | (5 << 6), 9 | (11 << 6), 9 | (3 << 6), 9 | (8 << 6), 9 | (6 << 6),
+    };
+    TTSIM_VERIFY((bits<7,7>(noc_ctrl)), UndefinedBehavior, // NOC_CMD_VC_STATIC
+        "DRAM request without a static VC: noc_ctrl=0x%x", noc_ctrl);
+    TTSIM_VERIFY(!noc_instance || (coord != mrisc_coords[channel]), UndefinedBehavior,
+        "NOC 1 request to DRAM channel %d's MRISC endpoint %d,%d", channel, coord & 63, coord >> 6);
+}
+#endif
 
 template<char tile_type>
 static void noc_cmd_ctrl(uint32_t tile_id, uint32_t noc_instance, uint32_t cmd_buf) {
@@ -1593,6 +1610,11 @@ static void noc_cmd_ctrl(uint32_t tile_id, uint32_t noc_instance, uint32_t cmd_b
         if ((dst_tile_type == tile_type) && (dst_tile_id == tile_id)) {
             noc_check_self_overlap(src_addr, dst_addr, noc_at_len_be);
         }
+#if TT_ARCH_VERSION == 1
+        if (dst_tile_type == 'D') {
+            noc_check_dram_request(noc_instance, noc_ctrl, dst_coordinate, dst_tile_id);
+        }
+#endif
         tile_wr_bytes(dst_coordinate, dst_addr, &p_tile->sram[src_addr], noc_at_len_be);
         if (bits<4,4>(noc_ctrl)) { // nonposted
             p_tile->niu_mst_wr_ack_received[noc_instance]++;
@@ -1617,6 +1639,7 @@ static void noc_cmd_ctrl(uint32_t tile_id, uint32_t noc_instance, uint32_t cmd_b
 #if TT_ARCH_VERSION == 1
             TTSIM_VERIFY((src_addr & 63) == (dst_addr & 63), UndefinedBehavior, "read: alignment of src_addr=0x%llx and dst_addr=0x%llx does not match",
                 src_addr, dst_addr);
+            noc_check_dram_request(noc_instance, noc_ctrl, src_coordinate, src_tile_id);
 #else
             TTSIM_VERIFY((src_addr & 31) == (dst_addr & 31), UndefinedBehavior, "read: alignment of src_addr=0x%llx and dst_addr=0x%llx does not match",
                 src_addr, dst_addr);
@@ -2008,7 +2031,7 @@ static std::pair<bool, uint32_t> tensix_mailbox_rd32(uint32_t tile_id, uint32_t 
     auto [p_tensix, reader] = tensix_mailbox_party(tile_id, riscv_id);
     // The hardware forgets a read waiting at a writer held in soft reset, and the reader hangs
     TTSIM_VERIFY(p_tensix->mailbox_has_data[instance][reader] || ttsim_rv32_get_core_active('T', tile_id, instance),
-        NonContractualBehavior, "mailbox %u to %u: read while the writer is in soft reset", instance, reader);
+        UndefinedBehavior, "mailbox %u to %u: read while the writer is in soft reset", instance, reader);
     if (!p_tensix->mailbox_has_data[instance][reader]) {
         return {false, 0};
     }
@@ -2218,7 +2241,7 @@ static void eth_ctrl_regs_wr32(uint32_t tile_id, uint32_t offset, uint32_t data)
             TTSIM_VERIFY(p_tile->erisc_mac_0 == 0x30000000, UnsupportedFunctionality, "ERISC_MAC_0=0x%x", p_tile->erisc_mac_0);
             TTSIM_VERIFY(p_tile->erisc_mac_1 == 6, UnsupportedFunctionality, "ERISC_MAC_1=0x%x", p_tile->erisc_mac_1);
             p_tile->erisc_iram_load = data; // Last bit gets set, then unset after copy is complete
-            TTSIM_VERIFY(data*16 + RV32_IRAM_SIZE <= sizeof(p_tile->sram), UnsupportedFunctionality, "invalid data=0x%x", data);
+            TTSIM_VERIFY(in_bounds(data, RV32_IRAM_SIZE / 16, sizeof(p_tile->sram) / 16), UnsupportedFunctionality, "invalid data=0x%x", data);
             memcpy(p_tile->erisc_iram, &p_tile->sram[data * 16], RV32_IRAM_SIZE);
             break;
         case ETH_CTRL_REGS_IERISC_RESET_PC: p_tile->ierisc_reset_pc = data; break;
@@ -2658,11 +2681,12 @@ static void arc_service_message(uint8_t code, uint32_t *resp) {
         case 0x52: // ARC_GO_BUSY
         case 0x53: // ARC_GO_SHORT_IDLE
         case 0x54: // ARC_GO_LONG_IDLE
-        case 0x56: // TRIGGER_RESET
         case 0x90: // TEST
         case 0xA0: // ASIC_STATE0
         case 0xA3: // ASIC_STATE3
-        case 0xB6: // PCIE_RETRAIN (WH) / TOGGLE_GDDR_RESET (BH)
+#if TT_ARCH_VERSION == 0
+        case 0xB6: // PCIE_RETRAIN
+#endif
         case 0xB7: // CURR_DATE
         case 0xBC: // UPDATE_M3_AUTO_RESET_TIMEOUT
         case 0xBA: // DEASSERT_RISCV_RESET
@@ -2671,6 +2695,11 @@ static void arc_service_message(uint8_t code, uint32_t *resp) {
         case 0xC7: // TT_PCIE_LOG
 #endif
             break; // does not modify modeled subsystems
+        case 0x56: // TRIGGER_RESET
+#if TT_ARCH_VERSION == 1
+        case 0xB6: // TOGGLE_GDDR_RESET
+#endif
+            TTSIM_ERROR(UnsupportedFunctionality, "arc message code=0x%x", code);
         default:
             TTSIM_ERROR(UnimplementedFunctionality, "arc message code=0x%x", code);
     }

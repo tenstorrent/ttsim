@@ -458,6 +458,7 @@ uint32_t tensix_cfg_rd32(TensixState *p_tensix, uint32_t bank, uint32_t offset) 
         CFG_REG_BANKED_RD(40)
         CFG_REG_BANKED_RD(56)
         CFG_REG_BANKED_RD(57)
+        CFG_REG_BANKED_RD(58)
         CFG_REG_BANKED_RD(59)
         CFG_REG_BANKED_RD(64)
         CFG_REG_BANKED_RD(65)
@@ -605,8 +606,7 @@ void tensix_cfg_wr32(TensixState *p_tensix, uint32_t bank, uint32_t offset, uint
         CFG_REG_BANKED_WR(50)
         CFG_REG_BANKED_WR(56)
         CFG_REG_BANKED_WR(57)
-        case UNP1_ADDR_CTRL_XY_REG_1_Xstride_ADDR32: // unpacker 1's copy is not modeled
-            TTSIM_ERROR(UnsupportedFunctionality, "reg=%d", reg);
+        CFG_REG_BANKED_WR(58)
         CFG_REG_BANKED_WR(59)
         case UNP1_FORCED_SHARED_EXP_shared_exp_ADDR32: // unpacker 1's copy is not modeled
             TTSIM_ERROR(UnsupportedFunctionality, "reg=%d", reg);
@@ -662,7 +662,6 @@ void tensix_cfg_wr32(TensixState *p_tensix, uint32_t bank, uint32_t offset, uint
     // XXX Move this into code generators so we can check these only on the specific case statements that modify them
     const TensixConfigState *p_config = &p_tensix->config[bank];
     CHECK_UNSUPPORTED_CFG_FIELDS(p_config);
-    CHECK_UNIMPLEMENTED_CFG_FIELDS(p_config);
     TTSIM_VERIFY(!p_config->ALU_ROUNDING_MODE_Fpu_srnd_en, UnsupportedFunctionality,
         "ALU_ROUNDING_MODE_Fpu_srnd_en: stochastic rounding is explicitly out of scope");
     TTSIM_VERIFY(!p_config->ALU_ROUNDING_MODE_Gasket_srnd_en, UnsupportedFunctionality,
@@ -1368,7 +1367,7 @@ TENSIX_EXECUTE_ZEROACC() {
 }
 
 TENSIX_EXECUTE_ZEROSRC() {
-    TTSIM_VERIFY(src_mask, UnsupportedFunctionality, "no-op mask: src_mask=%d", src_mask);
+    TTSIM_VERIFY(src_mask, NonContractualBehavior, "no-op mask: src_mask=%d", src_mask);
     TTSIM_VERIFY(!zero_val, UnsupportedFunctionality, "zero_val=%d", zero_val);
 
     // Note: ZEROSRC does not wait for an UNPACR still writing a bank it clears; on WH some of that UNPACR's datums can
@@ -1546,6 +1545,14 @@ TENSIX_EXECUTE_MOVB2D() {
         }
         if (!(instr_mod & 2)) {
             src_b_row++;
+        }
+    }
+    // A four-row move into the first half of an aligned block of eight rows also marks the second half's rows valid,
+    // their data unchanged, at the configured Dest width (HW erratum)
+    if ((n_rows == 4) && !(dst_row & 4)) {
+        bool cfg_dst32b = p_config->ALU_ACC_CTRL_Fp32_enabled || p_config->ALU_ACC_CTRL_INT8_math_enabled;
+        for (uint32_t row = 4; row < 8; row++) {
+            p_tensix->dst_row_valid[dst_valid_row(p_tensix, dst_row + row, cfg_dst32b)] = true;
         }
     }
     math_update_counters(p_tensix, pipe, addr_mode, true);
@@ -2594,7 +2601,7 @@ TENSIX_EXECUTE_PACR() {
     TTSIM_VERIFY(pack_dst_format == p_config->THCON_SEC1_REG1_Out_data_format, UnsupportedFunctionality, "Out_data_format inconsistent");
     TTSIM_VERIFY(pack_dst_format == p_config->THCON_SEC1_REG8_Out_data_format, UnsupportedFunctionality, "Out_data_format inconsistent");
 #endif
-    TTSIM_VERIFY(intermediate_format == pack_src_format, UndefinedBehavior,
+    TTSIM_VERIFY(intermediate_format == pack_src_format, UnsupportedFunctionality,
         "intermediate_format=%d mismatches late_from_format=%d", intermediate_format, pack_src_format);
     uint32_t pack_fmt_conv_mode = (p_config->PCK_DEST_RD_CTRL_Read_32b_data << 8) | (pack_src_format << 4) | pack_dst_format;
     // A 16-bit Dest read with an FP32 intermediate is no conversion: each datum's low half is a Dest cell's raw bits
@@ -3361,7 +3368,7 @@ TENSIX_EXECUTE_UNPACR() {
         bool bfp4_or_2 = (in_data_format == 7) || (in_data_format == 15);
         bool as_fp32 = (in_data_format == 4) && ((out_data_format == 4) || (out_data_format == 5) || (out_data_format == 1));
         bool as_in = ((out_data_format == 4) && ((in_data_format == 5) || (in_data_format == 6) || bfp4_or_2)) ||
-                     ((out_data_format == 6) && bfp4_or_2) ||
+                     ((out_data_format == 6) && bfp4_or_2) || ((out_data_format == 7) && (in_data_format == 15)) ||
                      (unpack_block_selection && (out_data_format == 5) && bfp4_or_2) ||
                      (unpack_block_selection && (out_data_format == 1) && ((in_data_format == 3) || (in_data_format == 11)));
         TTSIM_VERIFY(!as_fp32 && !as_in, NonContractualBehavior, "in_data_format=%d out_data_format=%d into Src",
@@ -3511,7 +3518,7 @@ TENSIX_EXECUTE_UNPACR() {
         TTSIM_VERIFY(in_bounds(first_datum, count, 65536), UnsupportedFunctionality,
             "bfp exponent index out of range: first_datum=%d count=%d", first_datum, count);
         // BFP4/BFP2 datums may start mid-word only if they also end in it; otherwise silicon garbles them
-        TTSIM_VERIFY(!(src_addr_bits & 127) || ((src_addr_bits & 127) + count * in_element_size_bits <= 128), UndefinedBehavior,
+        TTSIM_VERIFY(!(src_addr_bits & 127) || ((src_addr_bits & 127) + count * in_element_size_bits <= 128), UnsupportedFunctionality,
             "bfp_exp_stream: misaligned src_addr_bits=0x%x count=%d", src_addr_bits, count);
     }
     // BFP2 unpacks in pairs of datums: an odd count also writes the position after the last datum
@@ -5218,8 +5225,8 @@ TENSIX_EXECUTE_SFP_STOCH_RND() {
     TTSIM_VERIFY((instr_mod1 <= 7) || (instr_mod1 == 12) || (instr_mod1 == 13), UndefinedBehavior, "instr_mod1=%d", instr_mod1);
     TTSIM_VERIFY((instr_mod1 == 1) || (instr_mod1 == 2) || (instr_mod1 == 3) || (instr_mod1 == 6) || (instr_mod1 == 7),
         UnsupportedFunctionality, "instr_mod1=%d", instr_mod1);
-    // XXX tighten this to lreg_src_b == 9
-    TTSIM_VERIFY(!lreg_src_b || (lreg_src_b == 9), UnsupportedFunctionality, "lreg_src_b=%d", lreg_src_b);
+    // The float flavors above don't read VB, but BH's stall logic does: another VB can stall for nothing; 9 never does
+    TTSIM_VERIFY(lreg_src_b == 9, UnsupportedFunctionality, "lreg_src_b=%d: use 9 (LReg9, the constant +0.0)", lreg_src_b);
 
     // The discarded bits round up when they are at least this
 #if TT_ARCH_VERSION == 1
@@ -5646,7 +5653,7 @@ TENSIX_EXECUTE_SFPARECIP() {
     TTSIM_VERIFY(!imm12_math, UnsupportedFunctionality, "imm12_math=%d", imm12_math);
 #else
     TTSIM_VERIFY(instr_mod1 <= 5, NonContractualBehavior, "instr_mod1=%d", instr_mod1);
-    TTSIM_VERIFY(instr_mod1 != 1, UnimplementedFunctionality, "instr_mod1=%d", instr_mod1);
+    TTSIM_VERIFY(instr_mod1 != 1, UnsupportedFunctionality, "instr_mod1=%d", instr_mod1);
 #endif
     TTSIM_VERIFY(lreg_dest < 8, UnsupportedFunctionality, "lreg_dest=%d", lreg_dest);
 
@@ -5995,13 +6002,10 @@ TENSIX_EXECUTE_CFGSHIFTMASK() {
     tensix_cfg_wr32(p_tensix, state_id, 4 * cfg_reg, cfg_value);
     return true;
 #else
-    TTSIM_ERROR_NOFMT(UnimplementedFunctionality);
+    TTSIM_ERROR_NOFMT(UnsupportedFunctionality);
 #endif
 }
 #endif
-
-#define UNIMPLEMENTED_TENSIX_INST(name) \
-    TENSIX_EXECUTE_##name() { TTSIM_ERROR_NOFMT(UnimplementedFunctionality); }
 
 TENSIX_DECODERS()
 

@@ -10,6 +10,8 @@ const uint32_t g_num_chips = NUM_CHIPS;
 const uint32_t g_num_mmio_chips = NUM_MMIO_CHIPS;
 #if defined(NUM_MEM_CHIPS)
 const uint32_t g_num_mem_chips = NUM_MEM_CHIPS;
+const uint32_t g_num_io_dies = NUM_IO_DIES;
+static_assert(NUM_IO_DIES <= std::max(NUM_CHIPS, NUM_MMIO_CHIPS), "each I/O die's PCIe tile is in g_chips");
 #endif
 ChipState g_chips[std::max(NUM_CHIPS, NUM_MMIO_CHIPS)]; // an MMIO chip's PCIe tile lives here even with no chip behind it
 uint32_t g_current_chip_id;

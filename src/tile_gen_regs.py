@@ -4,15 +4,14 @@
 
 # Emits _out/{chip}/tile_regs.h from data/{chip}/tile_regs.json.
 # Each of its blocks gets its register offsets (an array's as NAME(i), with NAME_INDEX(offset)), its field positions for
-# bits<>() and NAME_VAL(x), x placed in the field, and the bits its fields cover as NAME_FIELDS_MASK, a struct of its
-# register values, their values at reset as BLOCK_AT_RESET, and case labels for the hand-written 32-bit read and write
-# switches, given the switched offset: a register reads as stored, and a write changes its sw = rw bits and sets the
-# onwrite = woset bits written 1, and a 32-bit word of a register without fields is unmodeled. A register wider than 64
-# bits is held as 32-bit words, its fields positioned within their word NAME_WORD. A hand register gets only its offset
-# and field positions: hand-written code holds its state and reads and writes it. A field reset from a signal resets to
-# 0 here, its value set where ttsim knows it. A block type's registers are shared by every block of that type, which
-# must agree on them; its field positions are those of the fields every such block places alike, for code that reads any
-# block of the type.
+# bits<>() and NAME_VAL(x), x placed in the field, and a 32-bit register's bits its fields cover as NAME_FIELDS_MASK, a
+# struct of its registers as 32-bit words, their values at reset as BLOCK_AT_RESET, and block_rd32() and block_wr32(), its
+# 32-bit accesses, a switch on the word: a register word reads as stored, and a write changes its sw = rw bits and sets the
+# onwrite = woset bits written 1. The switch doesn't take a word without fields, of a register the block doesn't model or of
+# a custom register, leaving it to the hand-written caller. A field of a register wider than 32 bits is positioned within its
+# word NAME_WORD, or not at all if it spans two. A custom register gets only its offset and field positions: hand-written
+# code holds its state and reads and writes it, and a block of only custom registers gets no struct. A field reset from a
+# signal resets to 0 here, its value set where ttsim knows it.
 import argparse
 import json
 import re
@@ -87,14 +86,12 @@ class Reg:
     fields: list[Field]
     count: int = 1 # an array of count registers at a stride
     stride: int = 0
-    hand: bool = False # hand-written code reads and writes it
+    custom: bool = False # hand-written code reads and writes it, holding its state
 
 @dataclass
 class Block:
     name: str
-    type: str
-    regs: list[Reg]
-    struct: str = ''
+    regs: list[Reg] # those ttsim models
 
 @dataclass
 class Instance:
@@ -105,21 +102,55 @@ class Instance:
     count: int = 1 # an array of count instances at a stride
     stride: int = 0
 
-# A register's elements as (case label, member): a dense array as one range of labels, indexed by the switched offset o
-def reg_elements(b: str, reg: Reg) -> list[tuple[str, str]]:
-    r = reg.name
-    name = f'{b.upper()}_{r.upper()}'
-    if reg.count == 1:
-        return [(name, f'(r).{r}')]
-    if (reg.stride * 8) == reg.width == 32:
-        return [(f'{name}(0) ... {name}({reg.count - 1})', f'(r).{r}[{name}_INDEX(o)]')]
-    return [(f'{name}({i})', f'(r).{r}[{i}]') for i in range(reg.count)]
+def struct_name(block: str) -> str:
+    return ''.join(word.capitalize() for word in block.split('_'))
+
+# A field's word in its register (0 in a 32-bit one) and its bits within it, or None for a field that spans two words
+def field_bits(reg: Reg, field: Field) -> Optional[tuple[int, int, int]]:
+    if (field.msb // 32) != (field.lsb // 32):
+        return None
+    return (field.lsb // 32, field.msb % 32, field.lsb % 32)
+
+# Word w of a register as its sw = rw bits and its onwrite = woset bits, or None for a word without fields
+def word_masks(b: str, reg: Reg, w: int) -> Optional[tuple[int, int]]:
+    fields = [field for field in reg.fields if mask(field.msb, field.lsb) & mask((32 * w) + 31, 32 * w)]
+    if not fields:
+        return None
+    assert all(field.sw in {'r', 'rw'} for field in fields), (b, reg) # reads of write-only fields: not yet needed
+    assert not any(field.singlepulse or field.onread for field in fields), (b, reg) # not plain storage: a custom register
+    (rw, woset) = (0, 0)
+    for field in fields:
+        m = (mask(field.msb, field.lsb) >> (32 * w)) & 0xFFFFFFFF
+        if field.sw == 'r':
+            continue
+        elif field.onwrite is None:
+            rw |= m
+        elif field.onwrite == 'woset':
+            woset |= m
+        else:
+            raise NotImplementedError(f'{b}.{reg.name}.{field.name}: onwrite = {field.onwrite}')
+    return (rw, woset)
+
+# A plain register's words as (case label, member, masks): a dense array of 32-bit registers as one range of labels
+def reg_words(b: str, reg: Reg) -> list[tuple[str, str, tuple[int, int]]]:
+    name = f'{b.upper()}_{reg.name.upper()}'
+    n = reg.width // 32
+    masks = [word_masks(b, reg, w) for w in range(n)]
+    if (reg.count > 1) and (reg.width == 32) and (reg.stride == 4) and (masks[0] is not None):
+        return [(f'{name}(0) / 4 ... {name}({reg.count - 1}) / 4', f'r.{reg.name}[{name}_INDEX(offset)]', masks[0])]
+    out = []
+    for i in range(reg.count):
+        (label, member) = (f'{name}({i}) / 4', f'r.{reg.name}[{i}]') if (reg.count > 1) else (f'{name} / 4', f'r.{reg.name}')
+        for w in range(n):
+            if masks[w] is not None:
+                out.append((f'({label}) + {w}' if w else label, f'{member}[{w}]' if (n > 1) else member, masks[w]))
+    return out
 
 def write_block(f: TextIO, block: Block) -> None:
     b = block.name
     for reg in block.regs:
         (r, width, offset, stride) = (reg.name, reg.width, reg.offset, reg.stride)
-        assert (width in {32, 64}) or (not (width % 32) and (reg.count == 1)), (b, reg)
+        assert not (width % 32), (b, reg)
         if reg.count > 1:
             f.write(f'#define {b.upper()}_{r.upper()}(i) (0x{offset:X} + 0x{stride:X} * (i))\n')
             f.write(f'#define {b.upper()}_{r.upper()}_INDEX(offset) (((offset) - 0x{offset:X}) / 0x{stride:X})\n')
@@ -130,82 +161,47 @@ def write_block(f: TextIO, block: Block) -> None:
             m = mask(field.msb, field.lsb)
             assert not (used & m) and (field.msb < width), (b, r, field)
             used |= m
+            position = field_bits(reg, field)
+            if position is None: # no position: its words are read whole
+                continue
+            (word, msb, lsb) = position
             name = f'{b.upper()}_{r.upper()}_{field.name.upper()}'
-            if width > 64: # within its 32-bit word
-                assert (field.msb // 32) == (field.lsb // 32), (b, r, field)
-                f.write(f'#define {name}_WORD {field.lsb // 32}\n')
-            (msb, lsb) = ((field.msb % 32, field.lsb % 32) if (width > 64) else (field.msb, field.lsb))
-            (t, suffix) = ('uint64_t', 'ull') if (width == 64) else ('uint32_t', 'u')
+            if width > 32:
+                f.write(f'#define {name}_WORD {word}\n')
             f.write(f'#define {name} {msb}, {lsb}\n')
-            f.write(f'#define {name}_VAL(x) (({t}(x) << {lsb}) & 0x{mask(msb, lsb):X}{suffix})\n')
-        if width <= 64:
+            f.write(f'#define {name}_VAL(x) ((uint32_t(x) << {lsb}) & 0x{mask(msb, lsb):X}u)\n')
+        if width == 32:
             assert 'fields_mask' not in {field.name for field in reg.fields}, (b, r)
-            f.write(f'#define {b.upper()}_{r.upper()}_FIELDS_MASK 0x{used:X}{"ull" if (width == 64) else "u"}\n')
+            f.write(f'#define {b.upper()}_{r.upper()}_FIELDS_MASK 0x{used:X}u\n')
     f.write('\n')
 
-    t = block.struct
+    # a block whose modeled registers are all custom has no storage, and its functions no r
+    stored = [reg for reg in block.regs if not reg.custom]
+    t = struct_name(b)
     resets = []
-    for reg in block.regs:
-        if reg.hand:
-            continue
+    for reg in stored:
         reset = sum(field.reset << field.lsb for field in reg.fields)
-        if not reset:
-            resets.append(f'.{reg.name} = ' + ('0x0' if ((reg.count == 1) and (reg.width <= 64)) else '{}'))
-        elif reg.width > 64:
-            resets.append(f'.{reg.name} = {{{", ".join(f"0x{(reset >> (32 * w)) & 0xFFFFFFFF:X}" for w in range(reg.width // 32))}}}')
-        elif reg.count == 1:
-            resets.append(f'.{reg.name} = 0x{reset:X}')
-        else:
-            resets.append(f'.{reg.name} = {{{", ".join([f"0x{reset:X}"] * reg.count)}}}')
+        words = [(reset >> (32 * w)) & 0xFFFFFFFF for w in range(reg.width // 32)] * reg.count
+        while words and not words[-1]:
+            words.pop()
+        resets.append(f'.{reg.name} = {{{", ".join(f"0x{x:X}" for x in words)}}}')
     assert 'at_reset' not in {reg.name for reg in block.regs}, b
-    f.write(f'static constexpr {t} {b.upper()}_AT_RESET = {{{", ".join(resets)}}};\n\n')
+    if stored:
+        f.write(f'static constexpr {t} {b.upper()}_AT_RESET = {{{", ".join(resets)}}};\n\n')
 
     rd_cases = []
     wr_cases = []
-    for reg in block.regs:
-        if reg.hand:
-            continue
-        r = reg.name
-        wide = reg.width > 64
-        for half in range(reg.width // 32):
-            shift = 32 * half
-            half_mask = mask(shift + 31, shift)
-            fields = [field for field in reg.fields if mask(field.msb, field.lsb) & half_mask]
-            if not fields:
-                continue
-            assert all(field.sw in {'r', 'rw'} for field in fields), (b, reg) # reads of write-only fields: not yet needed
-            assert not any(field.singlepulse or field.onread for field in fields), (b, reg) # not plain storage: a hand register
-            rw = 0
-            woset = 0
-            for field in fields:
-                m = mask(field.msb, field.lsb) & half_mask
-                onwrite = field.onwrite
-                if field.sw == 'r':
-                    continue
-                elif onwrite is None:
-                    rw |= m
-                elif onwrite == 'woset':
-                    woset |= m
-                else:
-                    raise NotImplementedError(f'{b}.{r}.{field.name}: onwrite = {onwrite}')
-            if wide: # held as 32-bit words
-                (rw, woset) = (rw >> shift, woset >> shift)
-            t_data = f'(uint64_t(data) << {shift})' if (shift and not wide) else ('uint64_t(data)' if (reg.width == 64) else 'data')
-            suffix = 'ull' if (reg.width == 64) else 'u'
-            for (label, member) in reg_elements(b, reg):
-                label += f' + {4 * half}' if half else ''
-                if wide:
-                    member += f'[{half}]'
-                rd_cases.append(f'    case {label}: return uint32_t({member}' + (f' >> {shift});' if (shift and not wide) else ');'))
-                statements = [] # none for a read-only word, which ignores the write
-                if rw:
-                    statements.append(f'{member} = ({member} & ~0x{rw:X}{suffix}) | ({t_data} & 0x{rw:X}{suffix});')
-                if woset:
-                    statements.append(f'{member} |= {t_data} & 0x{woset:X}{suffix};')
-                wr_cases.append(f'    case {label}: {" ".join(statements)} break;')
-
-    f.write(' \\\n'.join([f'#define {b.upper()}_RD32_CASES(r, o)'] + rd_cases) + '\n')
-    f.write(' \\\n'.join([f'#define {b.upper()}_WR32_CASES(r, o, data)'] + wr_cases) + '\n\n')
+    for reg in stored:
+        for (label, member, (rw, woset)) in reg_words(b, reg):
+            rd_cases.append(f'        case {label}: return {{{member}, true}};')
+            write = f'{member} = ({member} & ~0x{rw:X}u) | (data & 0x{rw | woset:X}u); ' if (rw | woset) else '' # read-only: ignored
+            wr_cases.append(f'        case {label}: {write}return true;')
+    (rd_r, wr_r) = (f'const {t} &r, ', f'{t} &r, ') if stored else ('', '')
+    check = '    TTSIM_ASSERT(!(offset & 3), "offset=0x%x", offset);\n'
+    f.write(f'static inline std::pair<uint32_t, bool> {b}_rd32({rd_r}uint32_t offset) {{\n{check}    switch (offset / 4) {{\n')
+    f.write('\n'.join(rd_cases + ['        default: return {0, false};']) + '\n    }\n}\n\n')
+    f.write(f'static inline bool {b}_wr32({wr_r}uint32_t offset, uint32_t data) {{\n{check}    switch (offset / 4) {{\n')
+    f.write('\n'.join(wr_cases + ['        default: return false;']) + '\n    }\n}\n\n')
 
 # The last byte of registers
 def regs_extent(regs: list[Reg]) -> int:
@@ -303,31 +299,14 @@ def main() -> None:
                 write_default_cases_macro(f, module, 'RD', 'wo')
                 write_default_cases_macro(f, module, 'WR', 'ro')
 
-        structs = {}
-        type_fields = {}
         for block in blocks:
-            # a type named after one of its blocks is that block alone, which gives its own field positions
-            assert (block.type == block.name) or (block.type not in {b.name for b in blocks}), block.type
-            block.struct = ''.join(word.capitalize() for word in block.type.split('_'))
-            layout = [(reg.name, reg.offset, reg.width, reg.count, reg.stride) for reg in block.regs if not reg.hand]
-            assert structs.setdefault(block.struct, layout) == layout, block.name
-            fields = [(reg.name, field.name, field.msb, field.lsb) for reg in block.regs for field in reg.fields]
-            type_fields[block.type] = [x for x in type_fields.get(block.type, fields) if x in fields]
-        for (t, layout) in structs.items():
-            f.write(f'struct {t} {{\n')
-            for (name, _, width, count, _) in layout:
-                if width > 64: # as 32-bit words
-                    f.write(f'    uint32_t {name}[{width // 32}];\n')
-                else:
-                    f.write(f'    uint{width}_t {name}' + (f'[{count}];\n' if (count > 1) else ';\n'))
-            f.write('};\n\n')
-        for (t, fields) in type_fields.items():
-            if t in {b.name for b in blocks}:
-                assert [b.type for b in blocks].count(t) == 1, t
+            stored = [reg for reg in block.regs if not reg.custom]
+            if not stored:
                 continue
-            for (r, name, msb, lsb) in fields:
-                f.write(f'#define {t.upper()}_{r.upper()}_{name.upper()} {msb}, {lsb}\n')
-            f.write('\n')
+            f.write(f'struct {struct_name(block.name)} {{\n')
+            for reg in stored: # as 32-bit words
+                f.write(f'    uint32_t {reg.name}' + (f'[{reg.count}]' if (reg.count > 1) else '') + (f'[{reg.width // 32}]' if (reg.width > 32) else '') + ';\n')
+            f.write('};\n\n')
         for block in blocks:
             write_block(f, block)
         write_maps(f, {b.name: b for b in blocks}, maps)

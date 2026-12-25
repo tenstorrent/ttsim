@@ -52,7 +52,9 @@
 
 #define DMA_BUFFER_SIZE (4u * 1024)
 #elif TT_ARCH_VERSION == 1
-#define PCIE_COORD (2 | (0 << 6))
+#define ARC_BAR0_APB_BASE 0x1FF00000 // the ARC's APB space, which BAR0 reaches only from PCIe 1
+#define ARC_BAR0_APB_LIMIT 0x1FFFFFFF
+#define ARC_COORD (8 | (0 << 6))
 #define PCIE_NIU0_BASE 0x1FD04000
 #define PCIE_NIU0_LIMIT 0x1FD05FFF
 #define PCIE_NIU1_BASE 0x1FD14000
@@ -348,7 +350,7 @@ static void tlb_window_read(uint32_t offset, void *p, uint32_t size) {
     TTSIM_VERIFY(!target.mcast, UndefinedBehavior, "multicast read");
 #if TT_ARCH_VERSION == 1
     // XXX add noc_instance param to tile_rd_bytes and move this code into it
-    if ((target.coord == PCIE_COORD) && (target.addr >= PCIE_NIU_BASE) && (target.addr <= PCIE_NIU_LIMIT)) [[unlikely]] {
+    if ((target.coord == pcie_coord()) && (target.addr >= PCIE_NIU_BASE) && (target.addr <= PCIE_NIU_LIMIT)) [[unlikely]] {
         TTSIM_VERIFY((size == 4) && !(target.addr & 3), UndefinedBehavior, "pcie_niu: addr=0x%llx size=%d", target.addr, size);
         mem_wr<uint32_t>(p, pcie_niu_rd32(0, target.addr - PCIE_NIU_BASE));
         return;
@@ -512,6 +514,10 @@ static void pcie_bar0_rd(uint32_t offset, void *p, uint32_t size) {
             mem_wr<uint32_t>(p, pcie_niu_rd32(noc, offset - (noc ? PCIE_NIU1_BASE : PCIE_NIU0_BASE)));
             break;
         }
+        case ARC_BAR0_APB_BASE ... ARC_BAR0_APB_LIMIT:
+            TTSIM_VERIFY(pcie_coord() == 11, UnsupportedFunctionality, "bar0: ARC APB from PCIe 0: offset=0x%x", offset);
+            tile_rd_bytes(ARC_COORD, ARC_APB_BASE + (offset - ARC_BAR0_APB_BASE), p, size);
+            break;
 #elif TT_ARCH_VERSION == 0
         case ARC_BAR0_CSM_BASE ... ARC_BAR0_CSM_LIMIT: {
             uint32_t csm_offset = offset - ARC_BAR0_CSM_BASE;
@@ -642,6 +648,10 @@ static void pcie_bar0_wr(uint32_t offset, const void *p, uint32_t size) {
             TTSIM_VERIFY(size == 4, UnsupportedFunctionality, "bar0: offset=0x%x size=%d", offset, size);
             TTSIM_VERIFY(!mem_rd<uint32_t>(p), UnimplementedFunctionality, "bar0: TLB %d strided=0x%x",
                 (offset - 0x1FC009D8) / 4, mem_rd<uint32_t>(p));
+            break;
+        case ARC_BAR0_APB_BASE ... ARC_BAR0_APB_LIMIT:
+            TTSIM_VERIFY(pcie_coord() == 11, UnsupportedFunctionality, "bar0: ARC APB from PCIe 0: offset=0x%x", offset);
+            tile_wr_bytes(ARC_COORD, ARC_APB_BASE + (offset - ARC_BAR0_APB_BASE), p, size);
             break;
 #endif
         default:

@@ -556,6 +556,7 @@ struct DmaEngine {
 
 #if TT_ARCH_VERSION == 1
 uint32_t pcie_niu_rd32(uint32_t noc_instance, uint32_t offset);
+uint32_t pcie_coord(); // the current chip's endpoint PCIe tile
 #endif
 
 struct PcieTile {
